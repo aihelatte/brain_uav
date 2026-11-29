@@ -67,13 +67,16 @@ def _pipeline_options(value):
     return {'pipeline':pipeline} if pipeline is not None else {}
 
 
+MIXED_BATCHES = tuple(f'{stage}-mixed' for stage in ('easy', 'medium', 'hard'))
+
+
 def jobs(experiment='baseline',batch=None,*,course_profile=None,pipeline=None):
     if course_profile is not None and (experiment!=COURSE_EXPERIMENT
             or course_profile not in COURSE_PROFILES
             or (course_profile!='500k' and batch!='hard-ann')):
         raise ValueError('Course profile is invalid for the requested experiment or batch.')
     allowed={
-        COURSE_EXPERIMENT:COURSE_BATCHES,
+        COURSE_EXPERIMENT:(*COURSE_BATCHES,*MIXED_BATCHES) if pipeline is not None else COURSE_BATCHES,
         GUIDANCE_EXPERIMENT:(None,'main','seed11'),
         GUIDANCE_CONTROL:(None,'seed11'),
         'baseline':(None,),
@@ -87,10 +90,18 @@ def jobs(experiment='baseline',batch=None,*,course_profile=None,pipeline=None):
         if set(pipeline)!={'seeds','device','max_steps','trajectory_archive'}:
             raise ValueError('Incomplete V2 pipeline batch settings.')
         seeds=pipeline['seeds']
-        if (not isinstance(seeds,list) or not 1<=len(seeds)<=4
+        if batch in MIXED_BATCHES:
+            if (not isinstance(seeds,dict) or set(seeds)!={'ann','snn'}
+                    or any(not isinstance(group,list) or not group for group in seeds.values())
+                    or sum(map(len,seeds.values()))>8 or pipeline['device']!='cuda'):
+                raise ValueError('Invalid mixed CUDA wave.')
+            stage=batch.split('-')[0]
+            return [job for model in ('ann','snn') for job in jobs(experiment,f'{stage}-{model}',
+                    course_profile=course_profile,pipeline=dict(pipeline,seeds=seeds[model]))]
+        if (not isinstance(seeds,list) or not 1<=len(seeds)<=8
                 or any(type(seed) is not int or seed<=0 for seed in seeds)
                 or len(set(seeds))!=len(seeds)):
-            raise ValueError('A pipeline launch requires one to four distinct positive seeds.')
+            raise ValueError('A pipeline launch requires one to eight distinct positive seeds.')
     if experiment==COURSE_EXPERIMENT:
         stage,model=batch.split('-')
         acc = model=='snn' or course_profile=='hard-ann-acc'
@@ -195,19 +206,22 @@ def parser():
     p.add_argument('--validation-pool',type=Path,required=True)
     p.add_argument('--source-manifest',type=Path,default=SOURCE_MANIFEST)
     p.add_argument('--experiment',choices=('baseline',LR_EXPERIMENT,*GUIDANCE_EXPERIMENTS,COURSE_EXPERIMENT),default='baseline')
-    p.add_argument('--batch',choices=('main','seed11',*COURSE_BATCHES))
+    p.add_argument('--batch',choices=('main','seed11',*COURSE_BATCHES,*MIXED_BATCHES))
     p.add_argument('--course-profile',choices=COURSE_PROFILES)
     p.add_argument('--pipeline-settings',dest='pipeline',type=json.loads,help=argparse.SUPPRESS)
     p.add_argument('--job')
     p.add_argument('--parent',type=Path)
     p.add_argument('--parent-sha256')
+    for model in ('ann','snn'):
+        p.add_argument(f'--parent-{model}',type=Path)
+        p.add_argument(f'--parent-{model}-sha256')
     p.add_argument('--pool-sha256')
     p.add_argument('--second-batch',type=Path)
     p.add_argument('--baseline-root',type=Path)
     p.add_argument('--control-root',type=Path)
     p.add_argument('--timeout',type=float,default=1800.)
     p.add_argument('--launch',action='store_true')
-    p.add_argument('--gate-only',action='store_true',help='Bounded four-process MPS CUDA correctness, never train.')
+    p.add_argument('--gate-only',action='store_true',help='Run the bounded MPS CUDA gate for the selected wave.')
     p.add_argument('--gate-report',type=Path)
     p.add_argument('--gate-timeout',type=float,default=300.)
     return p
@@ -251,10 +265,23 @@ def inputs(a):
         paths[model+'_stage_start']=path
     course=a.experiment==COURSE_EXPERIMENT
     stage=a.batch.split('-')[0] if course else 'easy'
-    if course and stage!='easy':
+    mixed = course and a.batch in MIXED_BATCHES
+    parents = {}
+    for model in ('ann','snn'):
+        key='parent_'+model
+        path, digest = getattr(a,key,None), getattr(a,key+'_sha256',None)
+        if mixed and stage!='easy':
+            if path is None or not digest:
+                raise ValueError(f'Missing {key} or SHA256.')
+            paths[key]=path
+            parents[model]=key
+        elif path is not None or digest is not None:
+            raise ValueError('Unexpected model-specific parent.')
+    if course and stage!='easy' and not mixed:
         if a.parent is None or a.parent_sha256 is None:
             raise ValueError('A course child batch requires the selected parent and SHA256.')
         paths['parent']=a.parent
+        parents[a.batch.split('-')[1]]='parent'
     elif course and (a.parent is not None or a.parent_sha256 is not None):
         raise ValueError('Course easy must start from the original BC.')
     hashes={k:file_hash(p) for k,p in paths.items()}
@@ -269,8 +296,9 @@ def inputs(a):
     evidence=dict(source=source,experiment=a.experiment,paths={k:str(p.resolve()) for k,p in paths.items()},hashes=hashes,pool_digest=pool.content_digest)
     if course:
         from brain_uav.scripts.run_v2_formal_course import parent_steps
-        evidence['global_steps_start']=parent_steps(stage,a.batch.split('-')[1],a.parent,a.parent_sha256,hashes,
-            course_profile=getattr(a,'course_profile',None),**_pipeline_options(a))
+        starts={model:parent_steps(stage,model,paths[key],getattr(a,key+'_sha256'),{'parent':hashes[key]},
+                course_profile=getattr(a,'course_profile',None),**_pipeline_options(a)) for model,key in parents.items()}
+        evidence['global_steps_start']=starts if mixed and starts else next(iter(starts.values()),0)
     return evidence
 
 
@@ -329,8 +357,11 @@ def stop_owned(processes,session):
 
 def initialization_binding(job,evidence):
     key='parent' if job['stage']!='easy' else job['model']+'_bc'
+    if key=='parent' and 'parent_'+job['model'] in evidence['paths']:
+        key='parent_'+job['model']
+    starts=evidence['global_steps_start']
     return dict(path=evidence['paths'][key],sha256=evidence['hashes'][key],
-                global_steps_start=evidence['global_steps_start'])
+                global_steps_start=starts[job['model']] if isinstance(starts,dict) else starts)
 
 
 def worker(a):
@@ -362,12 +393,20 @@ def worker(a):
         raise ValueError('The CUDA gate requires a CUDA pipeline batch.')
     initialization=initialization_binding(job,evidence) if course else None
     if course:
+        key='parent_'+job['model'] if a.batch in MIXED_BATCHES else 'parent'
+        parent=getattr(a,key,None)
         if a.pool_sha256!=evidence['hashes']['pool'] or (cfg.stage!='easy' and
-                (a.parent is None or str(a.parent.resolve())!=initialization['path']
-                 or a.parent_sha256!=initialization['sha256'])):
+                (parent is None or str(parent.resolve())!=initialization['path']
+                 or getattr(a,key+'_sha256')!=initialization['sha256'])):
             raise ValueError('Worker requested pool/parent differs from batch input.')
         if cfg.stage=='easy' and (a.parent is not None or a.parent_sha256 is not None):
             raise ValueError('Course easy worker must start from BC.')
+        if options and cfg.stage!='easy':
+            from brain_uav.scripts.run_v2_formal_course import parent_steps
+            start=parent_steps(cfg.stage,job['model'],parent,initialization['sha256'],
+                {'parent':evidence['hashes'][key]},course_profile=profile,**options)
+            if start!=initialization['global_steps_start']:
+                raise ValueError('Worker parent global_steps_start mismatch.')
     checkpoint=Path(initialization['path']) if course else getattr(a,job['model']+'_bc')
     directory=a.root/job['id'];directory.mkdir(exist_ok=False);started=time.perf_counter()
     status=dict(execution_completed=False,job=job,formal_passed=None,pid=os.getpid(),batch_id=manifest['batch_id'])
@@ -604,6 +643,14 @@ def validate_terminal(root,manifest,job,pool,*,recorded_root=None):
 
 def collect(a):
     batch_jobs(a)
+    if _pipeline_options(a):
+        from argparse import Namespace
+        from brain_uav.scripts.run_v2_formal_course import collect_batch
+        from brain_uav.trainers.v2_validation import load_v2_validation_pool
+        training=Namespace(**{**vars(a),'mode':'launch'})
+        evidence=inputs(training)
+        pool=load_v2_validation_pool(a.validation_pool,expected_level=a.batch.split('-')[0],expected_count=100)
+        return collect_batch(training,pool,evidence)
     if a.experiment in GUIDANCE_EXPERIMENTS:
         from brain_uav.scripts.v2_formal_easy_guidance import collect_guidance
         return collect_guidance(a)
@@ -747,6 +794,10 @@ def _launch(a):
                     command.extend(('--pipeline-settings',json.dumps(a.pipeline)))
                 if a.parent is not None:
                     command.extend(('--parent',str(a.parent),'--parent-sha256',a.parent_sha256))
+                for model in ('ann','snn'):
+                    key='parent_'+model
+                    if getattr(a,key,None) is not None:
+                        command.extend((f'--parent-{model}',str(getattr(a,key)),f'--parent-{model}-sha256',getattr(a,key+'_sha256')))
             if a.gate_only:
                 command.append('--gate-only')
             worker_started[job['id']]=time.perf_counter()
@@ -847,7 +898,10 @@ def main(argv=None):
     elif a.mode=='worker':
         if a.job not in {job['id'] for job in expected}:raise ValueError('Worker requires a job in the selected batch.')
         worker(a)
-    elif a.mode=='collect':collect(a)
+    elif a.mode=='collect':
+        selection=collect(a)
+        if _pipeline_options(a):
+            print(json.dumps(selection,indent=2))
     else:raise ValueError('Select launch/worker/collect explicitly.')
     return 0
 

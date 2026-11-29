@@ -44,26 +44,34 @@ def _seeds(value):
     return seeds
 
 
-def _settings(args):
-    width = 4 if args.device == 'cuda' else 1
-    for offset in range(0, len(args.seeds), width):
-        yield dict(seeds=args.seeds[offset:offset + width], max_steps=args.max_steps,
-                   trajectory_archive=args.trajectory_archive, device=args.device)
+def _waves(args, stage, models):
+    queue = [(model, seed) for model in models for seed in args.seeds]
+    for offset in range(0, len(queue), args.max_workers):
+        groups = {}
+        for model, seed in queue[offset:offset + args.max_workers]:
+            groups.setdefault(model, []).append(seed)
+        mixed = len(groups) > 1
+        name = 'mixed' if mixed else next(iter(groups))
+        settings = dict(seeds=groups if mixed else groups[name], max_steps=args.max_steps,
+                        trajectory_archive=args.trajectory_archive, device=args.device)
+        yield f'{stage}-{name}', settings
 
 
 def _plan(args):
     batches = {}
+    waves = {}
     for stage in args.stages:
-        for model in args.models:
-            batch = f'{stage}-{model}'
-            batches[batch] = [
-                [course.resolve_course_job(job, course_profile='500k', pipeline=settings)[0]
-                 for job in batch_runner.jobs(course.EXPERIMENT, batch, course_profile='500k', pipeline=settings)]
-                for settings in _settings(args)
-            ]
+        waves[stage] = []
+        for batch, settings in _waves(args, stage, args.models):
+            jobs = batch_runner.jobs(course.EXPERIMENT, batch, course_profile='500k', pipeline=settings)
+            waves[stage].append([job['id'] for job in jobs])
+            for model in dict.fromkeys(job['model'] for job in jobs):
+                batches.setdefault(f'{stage}-{model}', []).append([
+                    course.resolve_course_job(job, course_profile='500k', pipeline=settings)[0]
+                    for job in jobs if job['model'] == model])
     return dict(format='v2_training_pipeline', models=args.models, stages=args.stages, seeds=args.seeds,
                 max_steps=args.max_steps, device=args.device, trajectory_archive=args.trajectory_archive,
-                eval_independent=args.eval_independent, batches=batches,
+                eval_independent=args.eval_independent, batches=batches, waves=waves, max_workers=args.max_workers,
                 parents={model: str(path) for model, path in args.parents.items()})
 
 
@@ -104,27 +112,37 @@ def _publish_seed(source, target):
             _link_or_copy(item, target / item.name)
 
 
-def _run_batch(args, batch, pool_info, pool, parent):
-    candidates = []
-    for index, settings in enumerate(_settings(args), 1):
+def _run_stage(args, stage, pool_info, pool, parents):
+    candidates = {model: [] for model in parents}
+    for index, (batch, settings) in enumerate(_waves(args, stage, parents), 1):
         chunk = args.root / '.batches' / batch / f'part-{index:06d}'
+        model = batch.split('-')[1]
+        parent = parents.get(model)
         training = course.batch_args(args, batch, chunk / 'train', pool_info, parent,
                                      gate_report=chunk / 'gate' if args.device == 'cuda' else None)
         training.pipeline = settings
+        if model == 'mixed' and stage != 'easy':
+            for name, source in parents.items():
+                setattr(training, f'parent_{name}', Path(source['checkpoint']))
+                setattr(training, f'parent_{name}_sha256', source['checkpoint_sha256'])
         evidence = batch_runner.inputs(training)
         if args.device == 'cuda':
-            gate = course.batch_args(args, batch, chunk / 'gate', pool_info, parent, gate_only=True)
-            gate.pipeline = settings
+            gate = copy(training)
+            gate.root, gate.gate_only, gate.gate_report = chunk / 'gate', True, None
             batch_runner.launch(gate)
             batch_runner.launch(training)
         else:
             _run_cpu(training, evidence)
         for record in course.collect_batch(training, pool, evidence):
             source = Path(record['checkpoint']).parent
-            target = args.root / 'runs' / batch / f"seed{record['seed']}"
+            target = args.root / 'runs' / f"{stage}-{record['model']}" / f"seed{record['seed']}"
             _publish_seed(source, target)
-            candidates.append(dict(record, checkpoint=str(target / Path(record['checkpoint']).name),
+            candidates[record['model']].append(dict(record, checkpoint=str(target / Path(record['checkpoint']).name),
                                    terminal_evaluation=str(target / 'terminal_evaluation.json')))
+    return {model: _select(args, f'{stage}-{model}', records) for model, records in candidates.items()}
+
+
+def _select(args, batch, candidates):
     winner = course.select_winner(candidates, seeds=args.seeds)
     selection = args.root / 'winners' / f'{batch}.selection.json'
     if winner is not None:
@@ -165,7 +183,8 @@ def run_pipeline(args, plan):
         if stage != 'easy' and course.PREDECESSOR[stage] not in args.stages:
             for model, parent in external.items():
                 course.parent_steps(stage, model, parent['checkpoint'], parent['checkpoint_sha256'],
-                                    {'parent': parent['checkpoint_sha256']}, pipeline=True)
+                                    {'parent': parent['checkpoint_sha256']}, course_profile='500k',
+                                    pipeline=next(_waves(args, stage, [model]))[1])
     args.root.mkdir(parents=True, exist_ok=False)
     (args.root / 'runs').mkdir()
     (args.root / 'winners').mkdir()
@@ -179,6 +198,7 @@ def run_pipeline(args, plan):
         winners = {}
         for stage in args.stages:
             previous = course.PREDECESSOR.get(stage)
+            parents = {}
             for model in args.models:
                 batch = f'{stage}-{model}'
                 parent = None
@@ -189,7 +209,9 @@ def run_pipeline(args, plan):
                         continue
                 elif previous is not None:
                     parent = external[model]
-                winner = _run_batch(args, batch, evidence['validation'][stage], pools['validation'][stage], parent)
+                parents[model] = parent
+            for model, winner in _run_stage(args, stage, evidence['validation'][stage], pools['validation'][stage], parents).items():
+                batch = f'{stage}-{model}'
                 if winner is not None:
                     winners[batch] = winner
                 selection = args.root / 'winners' / f'{batch}.selection.json'
@@ -228,11 +250,14 @@ def main(argv=None):
     parser.add_argument('--eval-independent', action='store_true')
     parser.add_argument('--output-root', dest='root', type=Path, required=True)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--max-workers', type=int, choices=range(1,9), default=8)
     parser.add_argument('--input-root', type=Path, default=Path('/home/zj/projects/my_project'))
     parser.add_argument('--validation-pool-dir', type=Path)
     parser.add_argument('--source-manifest', type=Path, default=course.HARD_ANN_ACC_SOURCE_MANIFEST)
     parser.add_argument('--plan', action='store_true', help='Print all jobs without writing files or running training.')
     args = parser.parse_args(argv)
+    if args.device == 'cpu':
+        args.max_workers = 1
     args.root = args.root.resolve()
     args.input_root = args.input_root.resolve()
     args.source_manifest = args.source_manifest.resolve()

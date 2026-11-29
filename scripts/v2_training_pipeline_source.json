@@ -1,5 +1,5 @@
 {
-  "base_commit": "6e3cc21aa4df63e05416e4b7e723eba013375517",
+  "base_commit": "5f138dc8f09cf2144f94e5214767616e504ff74e",
   "sha256": {
     "scripts/online_v2_wd3_acc.sh": "2a1560d1f509a3e6351c017adfb2118e2cabdd649d5f27d9a9460ba4469231a8",
     "scripts/v2_formal_easy_baseline_config.json": "ba495168bc2f258b86703237d825a7eac136f02d6e33abc5b50fc5a24d8681eb",
@@ -73,10 +73,10 @@
     "src/brain_uav/scripts/run_full_experiment.py": "2784cde59c2415b8aad4c4d554e6e88d85768701cc6380d2db1c2282ea3253de",
     "src/brain_uav/scripts/run_full_pipeline.py": "a9ce6f2f23876be044c9954075129ecb02e8073e3e91d96dfd198ea7011f1a1d",
     "src/brain_uav/scripts/run_full_pipeline_candidates.py": "53c9bb5cb113a9bb4db3f3ff98e8e6385494860499eeec3ed00fe1b7f52ed23d",
-    "src/brain_uav/scripts/run_v2_formal_course.py": "d62e940b39b761fe5eb475f27c26e9b680472943a81cf375a7f1e5944d3b5765",
-    "src/brain_uav/scripts/run_v2_formal_easy_baseline.py": "8a687195ad4ddbc8e24bd03955bafd6c8e1de24ed92a50bb295bbbdda987b8e2",
+    "src/brain_uav/scripts/run_v2_formal_course.py": "2bf0fd5d12cabbd98af6dbb8587bba286bfe7ac7d4f8c70727f6efbb9ebe22ab",
+    "src/brain_uav/scripts/run_v2_formal_easy_baseline.py": "373c7fd7c7649dac66ac90aba3a9ce3e3afb2b29a8e35766f70cc228494408b7",
     "src/brain_uav/scripts/run_v2_online_wd3_acc.py": "ea65dca306551d1901bae23fc0a7cebc45deb314a0b092dfa08bb1840cb74e78",
-    "src/brain_uav/scripts/run_v2_pipeline.py": "7e79bea3e34c1f8a36a332f56325a5cf7a8a9806473fbf43a6e5046926c86fcd",
+    "src/brain_uav/scripts/run_v2_pipeline.py": "d518ca1a0049824ca48c244a51b7829875ea043a872abdbb2298a2c21a9de470",
     "src/brain_uav/scripts/run_v2_td3_curriculum.py": "b311c13cf31fb6aeaf86968107efa955a9e749bdf38446d7f860834cbc5fc745",
     "src/brain_uav/scripts/test_baseline_planners.py": "22325101812e6494375dfe32f61a8768c22a734885f9c29c5d4b5b42fe194e14",
     "src/brain_uav/scripts/train_bc.py": "784b7c34269d7f9457e24aba22de291ff954be12cbddcd7fa3c76295dbdd0055",

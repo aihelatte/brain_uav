@@ -143,7 +143,7 @@ class PipelineToolsTest(unittest.TestCase):
             self.assertEqual(plan['stages'], ['easy', 'medium'])
             self.assertEqual(plan['models'], ['ann', 'snn'])
             specs = plan['batches']['easy-snn']
-            self.assertEqual([[job['job']['seed'] for job in chunk] for chunk in specs], [[7, 11, 23, 41], [53]])
+            self.assertEqual([[job['job']['seed'] for job in chunk] for chunk in specs], [[7, 11, 23], [41, 53]])
             self.assertEqual(specs[1][0]['formal_config']['acc_eta'], .01)
             self.assertEqual(specs[1][0]['formal_config']['max_steps'], 500_000)
             self.assertEqual(specs[1][0]['trajectory_archive_mode'], 'full')
@@ -380,6 +380,132 @@ class PipelineToolsTest(unittest.TestCase):
             self.assertFalse((root / 'release.json').exists())
             batch.release(processes, root, session, course.EXPERIMENT, batch='medium-ann')
             self.assertEqual(course.read_json(root / 'release.json')['pids'], [33001, 33002])
+
+    def test_stage_wave_limits(self):
+        from brain_uav.scripts import run_v2_pipeline as pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'new'
+            argv = ['--output-root', str(root), '--models', 'ann,snn', '--stages', 'easy,medium,hard',
+                    '--seeds', '7,11,23,41', '--plan']
+            jobs = [f'{m}_seed{s}' for m in ('ann','snn') for s in (7,11,23,41)]
+            for extra, width in (([],8), (['--max-workers','4'],4), (['--device','cpu'],1)):
+                with redirect_stdout(StringIO()) as out:
+                    pipeline.main(argv + extra)
+                plan = json.loads(out.getvalue())
+                for stage in plan['stages']:
+                    self.assertEqual(plan['waves'][stage], [jobs[i:i+width] for i in range(0,8,width)])
+            for invalid in ('0','9'):
+                with self.assertRaises(SystemExit):
+                    pipeline.main(argv + ['--max-workers', invalid])
+            self.assertFalse(root.exists())
+
+    def test_mixed_gate_training_publication_and_blocked_model(self):
+        from brain_uav.scripts import run_v2_pipeline as pipeline
+        from brain_uav.v2_curriculum import derive_v2_component_seed
+        batch, course = pipeline.batch_runner, pipeline.course
+        phases = []
+        def inputs(args):
+            jobs = batch.batch_jobs(args)
+            starts, paths, hashes = {}, {}, {}
+            for job in jobs:
+                model, stage = job['model'], job['stage']
+                if stage == 'easy':
+                    key, path = model+'_bc', getattr(args,model+'_bc')
+                else:
+                    key = 'parent_'+model if args.batch.endswith('-mixed') else 'parent'
+                    path = getattr(args,key)
+                    self.assertEqual(path.name,f'{course.PREDECESSOR[stage]}-{model}.pt')
+                    self.assertEqual(batch.file_hash(path),getattr(args,key+'_sha256'))
+                paths[key], hashes[key] = str(path), model if stage=='easy' else batch.file_hash(path)
+                starts[model] = 150000 if model=='ann' else 180000
+            return dict(paths=paths,hashes=hashes,source={'sha256':{'fixture':'hash'}},pool_digest='fixture',
+                        global_steps_start=0 if stage=='easy' else
+                        starts if len(starts)>1 else starts[model])
+
+        def launch(args):
+            jobs = batch.batch_jobs(args)
+            phases.append((args.batch,args.gate_only,len(jobs)))
+            evidence = inputs(args)
+            proof=None if args.gate_only else batch.validate_gate(args,evidence)
+            manifest=dict(plan=batch.plan(args),inputs=evidence,batch_id=args.root.name,gate_evidence=proof)
+            batch.atomic_json(args.root/'manifest.json',manifest)
+            processes = {}
+            passed = {}
+            for pid,job in enumerate(jobs,10001 if args.gate_only else 20001):
+                spec,cfg = batch.resolved(job,course.EXPERIMENT,course_profile='500k',pipeline=args.pipeline)
+                components = ('model','replay','curriculum','exploration',*(f'{k}_generator' for k in cfg.curriculum_mix))
+                seeds = dict(base_seed=cfg.seed, **{f'{k}_seed':derive_v2_component_seed(cfg.seed,cfg.stage,k)
+                                                     for k in components})
+                binding = batch.initialization_binding(job,evidence)
+                if cfg.stage!='easy':
+                    self.assertEqual(binding['global_steps_start'],150000 if job['model']=='ann' else 180000)
+                    expected_parent=args.root.parents[3]/'winners'/f"{course.PREDECESSOR[cfg.stage]}-{job['model']}.pt"
+                    self.assertEqual(Path(binding['path']),expected_parent)
+                    self.assertEqual(binding['sha256'],batch.file_hash(expected_parent))
+                else:
+                    self.assertEqual(Path(binding['path']),getattr(args,job['model']+'_bc'))
+                processes[job['id']] = SimpleNamespace(pid=pid,poll=lambda:None)
+                batch.atomic_json(args.root/job['id']/'ready.json',dict(job=job,pid=pid,synchronized=True,
+                    resolved=spec,seed_manifest=seeds,initialization=binding))
+                directory=args.root/job['id']
+                batch.atomic_json(directory/'process.json',dict(pid=pid,exit_code=0))
+                if args.gate_only:
+                    identity=dict(job=job,pid=pid,batch_id=manifest['batch_id'],resolved=spec,
+                                  source_sha256=evidence['source']['sha256'],input_hashes=evidence['hashes'])
+                    batch.atomic_json(directory/'cuda_gate.json',dict(identity=identity,strict_passed=True,execution_completed=True))
+                    batch.atomic_json(directory/'worker_summary.json',dict(job=job,pid=pid,batch_id=manifest['batch_id'],
+                                      strict_passed=True,execution_completed=True))
+                else:
+                    (directory/'model.pt').write_text(f"{cfg.stage}-{job['model']}-{cfg.seed}")
+                    passed[job['id']]=not (cfg.stage=='medium' and job['model']=='snn' and block_snn)
+            session=Mock()
+            session.verify.return_value={'status':'verified'}
+            if cfg.stage!='easy' and args.batch.endswith('-mixed'):
+                ready_path=args.root/'ann_seed7'/'ready.json'
+                original=course.read_json(ready_path)
+                other=course.read_json(args.root/'snn_seed7'/'ready.json')
+                batch.atomic_json(ready_path,dict(original,initialization=other['initialization']))
+                with self.assertRaisesRegex(ValueError,'different parent'):
+                    batch.release(processes,args.root,session,course.EXPERIMENT,batch=args.batch)
+                self.assertFalse((args.root/'release.json').exists())
+                batch.atomic_json(ready_path,original)
+            batch.release(processes,args.root,session,course.EXPERIMENT,batch=args.batch)
+            session.verify.assert_called_once_with(processes)
+            self.assertEqual(course.read_json(args.root/'release.json')['pids'],[p.pid for p in processes.values()])
+            summary=dict(execution_completed=True,mps_cleanup={'stopped':True},formal_passed=passed)
+            if args.gate_only:
+                summary['gate_bindings']=batch.gate_bindings(args.root,manifest)
+            batch.atomic_json(args.root/'batch_summary.json',summary)
+
+        def terminal(root,manifest,job,pool):
+            path=root/job['id']/'model.pt'
+            goal=int(job['seed']==(11 if job['model']=='ann' else 23))
+            return dict(checkpoint=str(path),checkpoint_sha256=batch.file_hash(path),actual_steps=150000,
+                formal_passed=not (job['stage']=='medium' and job['model']=='snn' and block_snn),
+                evaluation=dict(goal_count=goal,scenarios=[dict(scenario_id='one',outcome='goal' if goal else 'timeout')]))
+
+        pools = {stage:dict(path=stage,sha256=stage) for stage in ('easy','medium','hard')}
+        pool=SimpleNamespace(content_digest='fixture',scenarios=[dict(scenario_id='one')],scenario_config=dict(max_steps=1000))
+        for block_snn in (False, True):
+            phases.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)/'new'
+                with (patch.object(course.provenance,'PYTHON',pipeline.sys.executable),
+                      patch.object(course,'prepare_pools',return_value=({'validation':pools},{'validation':dict.fromkeys(pools,pool)})),
+                      patch.object(batch,'inputs',side_effect=inputs), patch.object(batch,'launch',side_effect=launch),
+                      patch.object(batch,'validate_terminal',side_effect=terminal), patch.object(batch,'check_inputs'),
+                      patch.object(course,'episode_window',return_value=dict(count=1,successes=1))):
+                    pipeline.main(['--models','ann,snn','--stages','easy,medium,hard','--seeds','7,11,23,41',
+                                   '--output-root',str(root)])
+                self.assertEqual(phases,[(name,gate,n) for name,n in (('easy-mixed',8),('medium-mixed',8),
+                    ('hard-ann',4) if block_snn else ('hard-mixed',8)) for gate in (True,False)])
+                for model,seed in (('ann',11),('snn',23)):
+                    self.assertEqual((root/'winners'/f'easy-{model}.pt').read_text(),f'easy-{model}-{seed}')
+                    for candidate in (7,11,23,41):
+                        self.assertTrue((root/'runs'/f'easy-{model}'/f'seed{candidate}'/'model.pt').is_file())
+                self.assertEqual(course.read_json(root/'manifest.json')['batches']['hard-snn']['status'],
+                                 'blocked_by_no_formal_pass' if block_snn else 'promoted')
+                self.assertTrue((root/'report'/'README.md').is_file())
 
     def test_archive_and_rendering_controls(self):
         for mode, expected in [('full', [1, 2, 3, 4, 5]), ('failures', [1, 2, 3, 5]),

@@ -116,6 +116,12 @@ def parent_steps(stage, model, path, expected_hash, hashes, *, course_profile=No
     raw = load_v2_formal_checkpoint(path, expected_model_type=model, next_stage=stage,
                                     require_passed=True)
     if pipeline is not None:
+        if isinstance(pipeline, dict):
+            job = dict(model=model, stage=stage, seed=raw['formal_config']['seed'],
+                       acc_eta=.01 if model=='snn' else None)
+            spec, _ = resolve_course_job(job, course_profile=course_profile, pipeline=pipeline)
+            if raw['reward_config'] != spec['reward_config']:
+                raise ValueError('Selected parent RewardConfig differs from the pipeline.')
         # Explicit parents may come from a different budget or seed. The
         # checkpoint loader and stage initialization still enforce predecessor,
         # acceptance, architecture, scenario, rewards and collision radius.
