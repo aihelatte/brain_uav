@@ -27,6 +27,13 @@ PYTHONPATH=src /home/zj/envs/uav_torch/bin/python -u -B -m brain_uav.scripts.run
 
 ## 生成报告和按需重放
 
+已有批次记录时，管线会在写入最终 `manifest.json` 后导出两份目录，并打印绝对路径、文件数和总大小。后续阶段中断时也会导出已落盘的产物。
+
+- `exports/<YYYYMMDD_HHMMSS>--实验结果--<标签>/` 适合整目录下载。包含清单、场景池索引、报告、已有独立评估、晋级记录，以及各 seed 的指标和压缩轨迹。加 `--export-winner-pt` 可一并下载胜者权重。
+- `exports/<YYYYMMDD_HHMMSS>--非实验结果--<标签>/` 收纳胜者、各 seed 的终态与周期权重、原始批次工作区和场景池。
+
+默认标签由模型、阶段和实际 worker 上限组成，例如 `ann-snn_medium-hard_8w`。可用 `--run-label` 自定义，标签须有非空白内容，且不能含路径分隔符或 `..`。导出优先使用硬链接，链接失败时复制文件。硬链接与原文件共享内容，请勿原地编辑导出文件。
+
 ```bash
 PYTHONPATH=src python -m brain_uav.scripts.build_v2_report --run-dir "$out"
 

@@ -2,6 +2,7 @@
 
 import argparse
 from copy import copy
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -72,6 +73,7 @@ def _plan(args):
     return dict(format='v2_training_pipeline', models=args.models, stages=args.stages, seeds=args.seeds,
                 max_steps=args.max_steps, device=args.device, trajectory_archive=args.trajectory_archive,
                 eval_independent=args.eval_independent, batches=batches, waves=waves, max_workers=args.max_workers,
+                run_label=args.run_label, export_winner_pt=args.export_winner_pt,
                 parents={model: str(path) for model, path in args.parents.items()})
 
 
@@ -94,6 +96,49 @@ def _link_or_copy(source, target):
         os.link(source, target)
     except OSError:
         shutil.copyfile(source, target)
+
+
+def _export_results(args):
+    root = args.root
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    results, archive = [root / 'exports' / f'{stamp}--{kind}--{args.run_label}'
+                        for kind in ('实验结果', '非实验结果')]
+    totals = {}
+    for directory in (results, archive):
+        directory.mkdir(parents=True, exist_ok=False)
+        totals[directory] = [0, 0]
+
+    def link(path, directory):
+        target = directory / path.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(path, target)
+        totals[directory][0] += 1
+        totals[directory][1] += path.stat().st_size
+
+    for name in ('manifest.json', 'pools.json', 'independent.csv'):
+        if (root / name).is_file():
+            link(root / name, results)
+    for name, directory in (('report', results), ('independent', results),
+                            ('.batches', archive), ('pools', archive)):
+        tree = root / name
+        if tree.is_dir():
+            (directory / name).mkdir()
+            for path in tree.rglob('*'):
+                if path.is_dir():
+                    (directory / path.relative_to(root)).mkdir(parents=True, exist_ok=True)
+                elif path.is_file():
+                    link(path, directory)
+    for path in (root / 'runs').rglob('*'):
+        if path.is_file():
+            link(path, archive if path.suffix == '.pt' else results)
+    for path in (root / 'winners').glob('*.selection.json'):
+        link(path, results)
+    for path in (root / 'winners').glob('*.pt'):
+        link(path, archive)
+        if args.export_winner_pt:
+            link(path, results)
+    for directory, (count, size) in totals.items():
+        print(f'{directory}  ({count} files, {size / 1_000_000:.2f} MB)', flush=True)
 
 
 def _publish_seed(source, target):
@@ -235,6 +280,8 @@ def run_pipeline(args, plan):
         raise
     finally:
         atomic_json(manifest_path, manifest)
+        if manifest.get('batches'):
+            _export_results(args)
     return manifest
 
 
@@ -251,6 +298,8 @@ def main(argv=None):
     parser.add_argument('--output-root', dest='root', type=Path, required=True)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
     parser.add_argument('--max-workers', type=int, choices=range(1,9), default=8)
+    parser.add_argument('--run-label')
+    parser.add_argument('--export-winner-pt', action='store_true')
     parser.add_argument('--input-root', type=Path, default=Path('/home/zj/projects/my_project'))
     parser.add_argument('--validation-pool-dir', type=Path)
     parser.add_argument('--source-manifest', type=Path, default=course.HARD_ANN_ACC_SOURCE_MANIFEST)
@@ -258,6 +307,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.device == 'cpu':
         args.max_workers = 1
+    if args.run_label is None:
+        args.run_label = f"{'-'.join(args.models)}_{'-'.join(args.stages)}_{args.max_workers}w"
+    elif not args.run_label.strip() or any(part in args.run_label for part in ('/', '\\', '..')):
+        parser.error('--run-label must be nonblank and cannot contain path separators or "..".')
     args.root = args.root.resolve()
     args.input_root = args.input_root.resolve()
     args.source_manifest = args.source_manifest.resolve()

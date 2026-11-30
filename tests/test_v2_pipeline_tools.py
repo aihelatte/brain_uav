@@ -392,12 +392,81 @@ class PipelineToolsTest(unittest.TestCase):
                 with redirect_stdout(StringIO()) as out:
                     pipeline.main(argv + extra)
                 plan = json.loads(out.getvalue())
+                self.assertEqual(plan['run_label'], f'ann-snn_easy-medium-hard_{width}w')
+                self.assertFalse(plan['export_winner_pt'])
                 for stage in plan['stages']:
                     self.assertEqual(plan['waves'][stage], [jobs[i:i+width] for i in range(0,8,width)])
             for invalid in ('0','9'):
                 with self.assertRaises(SystemExit):
                     pipeline.main(argv + ['--max-workers', invalid])
             self.assertFalse(root.exists())
+
+    def test_export_label_cli(self):
+        from brain_uav.scripts import run_v2_pipeline as pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ['--models', 'ann', '--seeds', '7', '--stages', 'easy', '--plan',
+                    '--output-root', str(Path(tmp) / 'new'), '--export-winner-pt', '--run-label']
+            with redirect_stdout(StringIO()) as out:
+                pipeline.main(argv + ['trial-1'])
+            plan = json.loads(out.getvalue())
+            self.assertEqual(plan['run_label'], 'trial-1')
+            self.assertTrue(plan['export_winner_pt'])
+            for label in ('', '  ', 'a/b', r'a\b', 'a..b'):
+                with self.subTest(label=label), self.assertRaises(SystemExit):
+                    pipeline.main(argv + [label])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_result_exports(self):
+        from brain_uav.scripts import run_v2_pipeline as pipeline
+        results = {'manifest.json', 'pools.json', 'independent.csv', 'report/README.md',
+                   'independent/ann/easy.json', 'winners/easy-ann.selection.json',
+                   'runs/easy-ann/seed7/trajectories.jsonl.gz', 'runs/easy-ann/seed7/validation/one.json'}
+        winner = 'winners/easy-ann.pt'
+        archive = {winner, 'runs/easy-ann/seed7/model.pt', 'runs/easy-ann/seed7/model_periodic/step_1.pt',
+                   '.batches/easy-ann/train/log', 'pools/easy.json'}
+        for include_weights in (False, True):
+            with self.subTest(include_weights=include_weights), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in results | archive:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(name)
+                hashes = pipeline._artifact_hashes(root)
+                pipeline._export_results(SimpleNamespace(root=root, run_label='trial', export_winner_pt=include_weights))
+                for kind, expected in [('实验结果', results | ({winner} if include_weights else set())),
+                                       ('非实验结果', archive)]:
+                    directory, = (root / 'exports').glob(f'*--{kind}--trial')
+                    self.assertRegex(directory.name, r'^\d{8}_\d{6}--')
+                    self.assertEqual({p.relative_to(directory).as_posix() for p in directory.rglob('*')
+                                      if p.is_file()}, expected)
+                    for name in expected:
+                        self.assertTrue((directory / name).samefile(root / name))
+                    if kind == '实验结果':
+                        self.assertFalse((directory / 'runs/easy-ann/seed7/model_periodic').exists())
+                self.assertEqual(pipeline._artifact_hashes(root), hashes)
+
+    def test_interrupted_stage_exports_final_manifest(self):
+        from brain_uav.scripts import run_v2_pipeline as pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'new'
+            def stage(args, name, *unused):
+                if name == 'medium':
+                    raise RuntimeError('medium interrupted')
+                (root / 'winners/easy-ann.selection.json').write_text('{}')
+                return {'ann': {'seed': 7}}
+
+            pools = {'validation': {'easy': {}, 'medium': {}}}
+            with (patch.object(pipeline.course, 'prepare_pools', return_value=(pools, pools)),
+                  patch.object(pipeline, '_run_stage', side_effect=stage),
+                  self.assertRaisesRegex(RuntimeError, 'medium interrupted')):
+                pipeline.main(['--models', 'ann', '--stages', 'easy,medium', '--device', 'cpu',
+                               '--seeds', '7', '--output-root', str(root)])
+            results, = (root / 'exports').glob('*--实验结果--ann_easy-medium_1w')
+            manifest = json.loads((results / 'manifest.json').read_bytes())
+            self.assertEqual(manifest['status'], 'incomplete')
+            self.assertEqual(manifest['batches']['easy-ann']['status'], 'promoted')
+            self.assertTrue((results / 'winners/easy-ann.selection.json').is_file())
+            self.assertTrue((results / 'report/README.md').is_file())
 
     def test_mixed_gate_training_publication_and_blocked_model(self):
         from brain_uav.scripts import run_v2_pipeline as pipeline
