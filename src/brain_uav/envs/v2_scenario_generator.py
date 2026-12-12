@@ -541,9 +541,15 @@ class V2ScenarioGenerator:
     ) -> tuple[np.ndarray, np.ndarray] | None:
         scenario = self.scenario
         spec = _STAGE_SPECS[self.curriculum_level]
+        stage_ratio = (
+            scenario.v2_stage_distance_ratios[self.curriculum_level]
+            if scenario.v2_stage_distance_ratios
+            and self.curriculum_level in scenario.v2_stage_distance_ratios
+            else spec.distance_ratio
+        )
         distance_range = (
-            scenario.target_distance * spec.distance_ratio[0],
-            scenario.target_distance * spec.distance_ratio[1],
+            scenario.target_distance * stage_ratio[0],
+            scenario.target_distance * stage_ratio[1],
         )
         # Keep the legacy altitude scale when only the vertical ceiling grows.
         altitude_reference = min(

@@ -170,13 +170,39 @@ def _scenario_config_from_snapshot(value: Any) -> ScenarioConfig:
         raise ValueError('scenario_config must be a strict JSON object.')
     normalized = _strict_json_copy(value)
     expected_fields = {field.name for field in fields(ScenarioConfig)}
-    if set(normalized) != expected_fields:
+    optional_added = {
+        'max_normal_overload_g',
+        'max_angular_accel_gamma',
+        'max_angular_accel_psi',
+        'v2_stage_distance_ratios',
+    }
+    if set(normalized) - expected_fields or (expected_fields - set(normalized)) - optional_added:
         raise ValueError('scenario_config must contain the complete ScenarioConfig.')
+    effective = deepcopy(normalized)
+    for name in optional_added:
+        effective.setdefault(name, None)
+    if effective.get('no_fly_radius_range') is not None:
+        effective['no_fly_radius_range'] = tuple(effective['no_fly_radius_range'])
+    if effective.get('curriculum_distance_ratios') is not None:
+        effective['curriculum_distance_ratios'] = {
+            key: tuple(pair) for key, pair in effective['curriculum_distance_ratios'].items()
+        }
+    if effective.get('no_fly_radius_curriculum') is not None:
+        effective['no_fly_radius_curriculum'] = {
+            key: tuple(pair) for key, pair in effective['no_fly_radius_curriculum'].items()
+        }
+    if effective.get('v2_stage_distance_ratios') is not None:
+        effective['v2_stage_distance_ratios'] = {
+            key: tuple(pair) for key, pair in effective['v2_stage_distance_ratios'].items()
+        }
     try:
-        scenario = ScenarioConfig(**deepcopy(normalized))
+        scenario = ScenarioConfig(**effective)
     except (TypeError, ValueError) as exc:
         raise ValueError('scenario_config cannot construct ScenarioConfig.') from exc
-    if _scenario_config_snapshot(scenario) != normalized:
+    expected_roundtrip = deepcopy(normalized)
+    for name in optional_added:
+        expected_roundtrip.setdefault(name, None)
+    if _scenario_config_snapshot(scenario) != expected_roundtrip:
         raise ValueError('scenario_config is not a normalized ScenarioConfig snapshot.')
     return scenario
 
@@ -862,6 +888,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--shard-size', type=int, default=25)
     parser.add_argument('--scenario-pool', type=Path, default=None)
     parser.add_argument(
+        '--scenario-preset',
+        choices=('default', 'upgraded'),
+        default='default',
+        help='Select legacy default V2 ScenarioConfig or Plan A + 12g kinematic upgraded preset.',
+    )
+    parser.add_argument(
         '--world-z-max',
         type=float,
         default=None,
@@ -879,11 +911,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
-    scenario = (
-        None
-        if args.world_z_max is None
-        else ScenarioConfig(world_z_max=args.world_z_max)
-    )
+    if args.scenario_preset == 'upgraded':
+        scenario = ScenarioConfig.upgraded_preset()
+        if args.world_z_max is not None:
+            object.__setattr__(scenario, 'world_z_max', float(args.world_z_max))
+    else:
+        scenario = (
+            None
+            if args.world_z_max is None
+            else ScenarioConfig(world_z_max=args.world_z_max)
+        )
     heuristic_parameters = {
         'repulsive_gain': args.heuristic_repulsive_gain,
         'influence_margin': args.heuristic_influence_margin,

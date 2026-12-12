@@ -277,6 +277,13 @@ class V2StaticNoFlyTrajectoryEnv(StaticNoFlyTrajectoryEnv):
             )
             prev_state = self.state.copy()
             prev_action = self.prev_action.copy()
+            if self._has_physics_constraints():
+                action, clipped, n_perp = self._enforce_physics_constraints(action, prev_action)
+                self.last_action_clipped_by_physics = clipped
+                self.last_normal_overload_g = n_perp
+            else:
+                self.last_action_clipped_by_physics = False
+                self.last_normal_overload_g = 1.0
             prev_distance = self._goal_distance(prev_state[:3])
             prev_best_goal_distance = self.best_goal_distance_so_far
             self._apply_action(action)

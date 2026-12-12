@@ -69,12 +69,58 @@ class ScenarioConfig:
     dual_zone_min_margin: float = 110.0
     easy_two_zone_min_gap: float = 130.0
     easy_two_zone_blocker_probability: float = 0.5
+    max_normal_overload_g: float | None = None
+    max_angular_accel_gamma: float | None = None
+    max_angular_accel_psi: float | None = None
+    v2_stage_distance_ratios: dict[str, tuple[float, float]] | None = None
 
     def __post_init__(self) -> None:
         if self.world_xy is None:
             object.__setattr__(self, 'world_xy', self.target_distance * self.world_xy_margin_ratio)
         if self.world_z_max is None:
             object.__setattr__(self, 'world_z_max', self.world_xy / 3.0)
+        for name in (
+            'max_normal_overload_g',
+            'max_angular_accel_gamma',
+            'max_angular_accel_psi',
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                if isinstance(value, bool) or not isfinite(float(value)) or float(value) <= 0.0:
+                    raise ValueError(f'{name} must be a positive finite number when set.')
+                object.__setattr__(self, name, float(value))
+        if self.max_normal_overload_g is not None and self.max_normal_overload_g <= 1.0:
+            raise ValueError('max_normal_overload_g must exceed 1.0 g for level flight.')
+
+    @classmethod
+    def upgraded_preset(cls) -> 'ScenarioConfig':
+        """Return Plan A (2400 km / 1500 s) + 3 training-time kinematic constraints."""
+        return cls(
+            dt=1.0,
+            speed=2.5,
+            gamma_max=0.45,
+            delta_gamma_max=0.040,
+            delta_psi_max=0.048,
+            target_distance=2400.0,
+            curriculum_distance_ratios={
+                'easy': (0.55, 0.85),
+                'easy_two_zone': (0.70, 0.85),
+                'medium': (0.80, 1.02),
+                'hard': (0.98, 1.15),
+                'benchmark': (0.98, 1.15),
+            },
+            v2_stage_distance_ratios={
+                'easy': (0.55, 0.85),
+                'medium': (0.80, 1.02),
+                'hard': (0.98, 1.15),
+            },
+            world_xy=1800.0,
+            world_z_max=450.0,
+            max_steps=1500,
+            max_normal_overload_g=12.0,
+            max_angular_accel_gamma=0.025,
+            max_angular_accel_psi=0.025,
+        )
 
     def distance_ratio_range_for_level(self, level: str) -> tuple[float, float]:
         try:

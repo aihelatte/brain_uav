@@ -160,20 +160,36 @@ def scenario_config_from_snapshot(value: Any) -> ScenarioConfig:
     if not isinstance(copied, dict):
         raise ValueError('scenario_config must be a strict JSON object.')
     expected_fields = {item.name for item in fields(ScenarioConfig)}
-    if set(copied) != expected_fields:
+    optional_added = {
+        'max_normal_overload_g',
+        'max_angular_accel_gamma',
+        'max_angular_accel_psi',
+        'v2_stage_distance_ratios',
+    }
+    if set(copied) - expected_fields or (expected_fields - set(copied)) - optional_added:
         raise ValueError('scenario_config fields do not match ScenarioConfig.')
-    copied['no_fly_radius_range'] = tuple(copied['no_fly_radius_range'])
-    copied['curriculum_distance_ratios'] = {
-        key: tuple(pair) for key, pair in copied['curriculum_distance_ratios'].items()
+    effective = dict(copied)
+    for name in optional_added:
+        effective.setdefault(name, None)
+    effective['no_fly_radius_range'] = tuple(effective['no_fly_radius_range'])
+    effective['curriculum_distance_ratios'] = {
+        key: tuple(pair) for key, pair in effective['curriculum_distance_ratios'].items()
     }
-    copied['no_fly_radius_curriculum'] = {
-        key: tuple(pair) for key, pair in copied['no_fly_radius_curriculum'].items()
+    effective['no_fly_radius_curriculum'] = {
+        key: tuple(pair) for key, pair in effective['no_fly_radius_curriculum'].items()
     }
+    if effective['v2_stage_distance_ratios'] is not None:
+        effective['v2_stage_distance_ratios'] = {
+            key: tuple(pair) for key, pair in effective['v2_stage_distance_ratios'].items()
+        }
     try:
-        result = ScenarioConfig(**copied)
+        result = ScenarioConfig(**effective)
     except (TypeError, ValueError) as exc:
         raise ValueError('scenario_config is invalid.') from exc
-    if scenario_config_snapshot(result) != _strict_json_copy(value):
+    expected_roundtrip = _strict_json_copy(value)
+    for name in optional_added:
+        expected_roundtrip.setdefault(name, None)
+    if scenario_config_snapshot(result) != expected_roundtrip:
         raise ValueError('scenario_config does not round-trip exactly.')
     return result
 

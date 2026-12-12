@@ -100,6 +100,8 @@ class StaticNoFlyTrajectoryEnv(gym.Env):
         self.last_reward_component_error = 0.0
         self.last_terminal_los_active = False
         self.last_terminal_radial_tangential_active = False
+        self.last_action_clipped_by_physics = False
+        self.last_normal_overload_g = 1.0
 
     def seed(self, seed: int | None = None) -> None:
         self.rng = np.random.default_rng(seed)
@@ -124,12 +126,82 @@ class StaticNoFlyTrajectoryEnv(gym.Env):
         self.best_goal_distance_so_far = self._goal_distance(self.state[:3])
         self.last_segment_goal_distance = self.best_goal_distance_so_far
         self.last_goal_reached_by_segment = False
+        self.last_action_clipped_by_physics = False
+        self.last_normal_overload_g = 1.0
         return self._get_obs(), self._info(progress=0.0)
+
+    def _has_physics_constraints(self) -> bool:
+        cfg = self.scenario
+        return (
+            cfg.max_normal_overload_g is not None
+            or cfg.max_angular_accel_gamma is not None
+            or cfg.max_angular_accel_psi is not None
+        )
+
+    def _enforce_physics_constraints(
+        self,
+        action: np.ndarray,
+        prev_action: np.ndarray,
+    ) -> tuple[np.ndarray, bool, float]:
+        cfg = self.scenario
+        dt = float(cfg.dt)
+        d_gamma = float(action[0])
+        d_psi = float(action[1])
+        clipped = False
+
+        if cfg.max_angular_accel_gamma is not None:
+            max_step = float(cfg.max_angular_accel_gamma) * dt * dt
+            lo = float(prev_action[0]) - max_step
+            hi = float(prev_action[0]) + max_step
+            new_dg = float(np.clip(d_gamma, lo, hi))
+            if new_dg != d_gamma:
+                clipped = True
+                d_gamma = new_dg
+        if cfg.max_angular_accel_psi is not None:
+            max_step = float(cfg.max_angular_accel_psi) * dt * dt
+            lo = float(prev_action[1]) - max_step
+            hi = float(prev_action[1]) + max_step
+            new_dp = float(np.clip(d_psi, lo, hi))
+            if new_dp != d_psi:
+                clipped = True
+                d_psi = new_dp
+
+        g0 = 9.80665
+        v_m_s = float(cfg.speed) * 1000.0
+        gamma0 = float(self.state[3])
+        cos_g = math.cos(gamma0)
+        ay = (v_m_s * (d_gamma / dt)) / g0
+        az = (v_m_s * cos_g * (d_psi / dt)) / g0
+        n_perp = math.hypot(ay + cos_g, az)
+
+        if cfg.max_normal_overload_g is not None:
+            n_limit = float(cfg.max_normal_overload_g) * 0.995
+            if n_perp > n_limit:
+                a_sq = ay * ay + az * az
+                if a_sq > 1e-12:
+                    disc = (cos_g * ay) ** 2 + a_sq * max(n_limit * n_limit - cos_g * cos_g, 0.0)
+                    scale = (-cos_g * ay + math.sqrt(max(disc, 0.0))) / a_sq
+                    scale = max(0.0, min(1.0, scale))
+                    d_gamma *= scale
+                    d_psi *= scale
+                    clipped = True
+                    ay = (v_m_s * (d_gamma / dt)) / g0
+                    az = (v_m_s * cos_g * (d_psi / dt)) / g0
+                    n_perp = math.hypot(ay + cos_g, az)
+
+        return np.array([d_gamma, d_psi], dtype=np.float32), clipped, float(n_perp)
 
     def step(self, action: np.ndarray):
         action = np.asarray(action, dtype=np.float32).clip(self.action_space.low, self.action_space.high)
         prev_state = self.state.copy()
         prev_action = self.prev_action.copy()
+        if self._has_physics_constraints():
+            action, clipped, n_perp = self._enforce_physics_constraints(action, prev_action)
+            self.last_action_clipped_by_physics = clipped
+            self.last_normal_overload_g = n_perp
+        else:
+            self.last_action_clipped_by_physics = False
+            self.last_normal_overload_g = 1.0
         prev_distance = self._goal_distance(prev_state[:3])
         prev_best_goal_distance = self.best_goal_distance_so_far
         self._apply_action(action)
@@ -1164,4 +1236,8 @@ class StaticNoFlyTrajectoryEnv(gym.Env):
                 terminal_los_active=self.last_terminal_los_active,
                 terminal_radial_tangential_active=self.last_terminal_radial_tangential_active,
             )
+        if self._has_physics_constraints():
+            info['executed_action'] = self.prev_action.copy().tolist()
+            info['normal_overload_g'] = float(self.last_normal_overload_g)
+            info['action_clipped_by_physics'] = bool(self.last_action_clipped_by_physics)
         return info
