@@ -175,25 +175,35 @@ def run_preflight_check(
 
     if args.device == 'cuda':
         try:
-            import torch
-
-            if not torch.cuda.is_available():
-                errors.append('CUDA requested but torch.cuda.is_available() is False.')
-            else:
-                free_bytes, total_bytes = torch.cuda.mem_get_info(0)
-                info['cuda_device'] = torch.cuda.get_device_name(0)
-                info['cuda_free_gib'] = round(free_bytes / (1024**3), 2)
-                info['cuda_total_gib'] = round(total_bytes / (1024**3), 2)
-        except Exception as exc:
-            errors.append(f'CUDA check failed: {exc}')
-
-        try:
-            active_gpu = sorted(int(p) for p in check_gpu_idle())
+            self_pid = os.getpid()
+            active_gpu = sorted(int(p) for p in check_gpu_idle() if int(p) != self_pid)
             info['active_gpu_pids'] = active_gpu
             if active_gpu and not args.allow_busy_gpu:
                 errors.append(f'GPU currently in use by PIDs {active_gpu}.')
         except Exception as exc:
             errors.append(f'GPU process query failed: {exc}')
+
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                errors.append('CUDA requested but torch.cuda.is_available() is False.')
+            else:
+                info['cuda_device'] = torch.cuda.get_device_name(0)
+                smi = subprocess.run(
+                    ['nvidia-smi', '--query-gpu=memory.free,memory.total', '--format=csv,noheader,nounits'],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if smi.returncode == 0 and smi.stdout.strip():
+                    first_line = smi.stdout.strip().splitlines()[0]
+                    free_mib, total_mib = [float(x.strip()) for x in first_line.split(',')[:2]]
+                    info['cuda_free_gib'] = round(free_mib / 1024.0, 2)
+                    info['cuda_total_gib'] = round(total_mib / 1024.0, 2)
+        except Exception as exc:
+            errors.append(f'CUDA check failed: {exc}')
 
     if args.mps:
         for binary in (MPS_CONTROL, MPS_SERVER):
