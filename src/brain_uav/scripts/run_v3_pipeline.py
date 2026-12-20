@@ -224,19 +224,22 @@ def run_preflight_check(
 
 
 def _scenario_physical_keys(pool) -> list[str]:
-    return [
-        json.dumps(
-            {
-                'state': s['state'],
-                'goal': s['goal'],
-                'zones': s.get('zones', []),
-                'curriculum_level': s.get('curriculum_level'),
-            },
-            sort_keys=True,
-            separators=(',', ':'),
+    keys = []
+    for record in pool.scenarios:
+        payload = record['payload'] if isinstance(record, dict) and 'payload' in record else record
+        keys.append(
+            json.dumps(
+                {
+                    'state': payload['state'],
+                    'goal': payload['goal'],
+                    'zones': payload.get('zones', []),
+                    'curriculum_level': payload.get('curriculum_level'),
+                },
+                sort_keys=True,
+                separators=(',', ':'),
+            )
         )
-        for s in pool.scenarios
-    ]
+    return keys
 
 
 def prepare_v3_pools(
@@ -291,8 +294,8 @@ def prepare_v3_pools(
 
     val_keys: set[str] = set()
     for stage in stages:
-        p = pools_dir / f'v2_validation_{stage}.json'
-        pool_obj = validation_pools[stage]
+        p = Path(validation_pools[stage])
+        pool_obj = load_v2_validation_pool(p, expected_level=stage)
         val_keys.update(_scenario_physical_keys(pool_obj))
         evidence['validation'][stage] = {
             'path': f'pools/{p.name}',
@@ -307,15 +310,13 @@ def prepare_v3_pools(
         for stage in stages:
             p = pools_dir / f'v2_independent_{stage}.json'
             if p.is_file():
-                pool_obj = load_v2_validation_pool(p)
+                pool_obj = load_v2_validation_pool(p, expected_level=stage)
             else:
-                stage_seed = derive_validation_stage_seed(independent_seed, stage)
                 pool_obj = generate_v2_validation_pool(
-                    stage=stage,
-                    scenario_config=scenario_config,
-                    master_seed=independent_seed,
-                    stage_seed=stage_seed,
+                    scenario_config,
+                    stage,
                     scenario_count=scenario_count,
+                    master_seed=independent_seed,
                     uav_collision_radius=uav_collision_radius,
                 )
                 save_v2_validation_pool(p, pool_obj)
@@ -761,7 +762,7 @@ def run_independent_evaluation(
         )
         for stage in stages:
             ind_pool_info = pools_evidence['independent'][stage]
-            ind_pool = load_v2_validation_pool(root / ind_pool_info['path'])
+            ind_pool = load_v2_validation_pool(root / ind_pool_info['path'], expected_level=stage)
             eval_result = evaluate_v2_fixed_validation(
                 frozen['actor'],
                 ind_pool,

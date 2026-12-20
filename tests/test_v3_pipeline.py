@@ -255,6 +255,27 @@ class TestV3Pipeline(unittest.TestCase):
             self.assertEqual(audit_out['report']['archive_status'], 'checked')
             self.assertTrue(audit_out['report']['all_listed_files_verified'])
 
+    def test_prepare_v3_pools_real_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'v3_pools_real'
+            root.mkdir()
+            evidence = v3.prepare_v3_pools(
+                root,
+                scenario_config=ScenarioConfig.upgraded_preset(),
+                stages=('easy', 'medium', 'hard'),
+                validation_seed=20260904,
+                independent_seed=20261121,
+                scenario_count=2,
+                uav_collision_radius=0.0,
+                include_independent=True,
+            )
+            self.assertEqual(set(evidence['validation'].keys()), {'easy', 'medium', 'hard'})
+            self.assertEqual(set(evidence['independent'].keys()), {'easy', 'medium', 'hard'})
+            self.assertTrue((root / 'pools.json').is_file())
+            for stage in ('easy', 'medium', 'hard'):
+                self.assertEqual(evidence['validation'][stage]['scenario_count'], 2)
+                self.assertEqual(evidence['independent'][stage]['scenario_count'], 2)
+
     def test_v2_defaults_untouched(self) -> None:
         cfg = ScenarioConfig()
         self.assertIsNone(cfg.max_normal_overload_g)
