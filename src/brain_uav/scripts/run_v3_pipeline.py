@@ -75,6 +75,10 @@ def atomic_write_json(path: Path, payload: Any) -> None:
 
 def _link_or_copy(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        if source.resolve() == target.resolve():
+            return
+        target.unlink()
     try:
         os.link(source, target)
     except OSError:
@@ -740,7 +744,7 @@ def run_independent_evaluation(
 ) -> list[dict[str, Any]]:
     """Evaluate each model's final-stage winner on the disjoint independent test pools."""
 
-    from brain_uav.scripts.v2_ann_common_state_diagnostic import load_diagnostic_inputs
+    from brain_uav.scripts.diagnose_v2_policy import load_diagnostic_inputs
 
     ind_dir = root / 'independent'
     ind_dir.mkdir(parents=True, exist_ok=True)
@@ -1102,6 +1106,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument('--plan', action='store_true', help='Print execution plan only (no writes).')
     mode.add_argument('--check', action='store_true', help='Run read-only preflight check (no writes).')
     mode.add_argument('--launch', action='store_true', help='Execute the full V3 training pipeline.')
+    mode.add_argument('--finalize', action='store_true', help='Finalize an already-trained --root (winner selection, independent eval, report, split export, audit).')
 
     parser.add_argument('--root', type=Path, default=None, help='Output root directory for this run.')
     parser.add_argument('--run-label', type=str, default='v3_2400km_12g_4seed', help='Label used for split export folders.')
@@ -1132,7 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif not args.root.is_absolute():
         args.root = REPO_ROOT / args.root
 
-    if not args.check and not args.launch:
+    if not args.check and not args.launch and not args.finalize:
         print(json.dumps(build_plan(args), ensure_ascii=False, indent=2))
         return 0
 
@@ -1140,6 +1145,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = run_preflight_check(args)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report['ok'] else 1
+
+    if args.finalize:
+        root = args.root
+        if not root.is_dir():
+            print(f'[ERROR] Finalize root does not exist: {root}', file=sys.stderr)
+            return 2
+        plan = build_plan(args)
+        stages = _resolve_stages(args.max_stage)
+        pools_evidence = json.loads((root / 'pools.json').read_text(encoding='utf-8'))
+        status_path = root / 'status.json'
+        status_data = json.loads(status_path.read_text(encoding='utf-8')) if status_path.is_file() else {}
+        run_results = status_data.get('results', {})
+        mps_session_path = root / 'mps' / 'session.json'
+        mps_cleanup = json.loads(mps_session_path.read_text(encoding='utf-8')) if mps_session_path.is_file() else {}
+        mps_info = {
+            'enabled': bool(status_data.get('use_mps', args.mps)),
+            'stopped': bool(mps_cleanup.get('stopped', True)),
+            'cleanup': mps_cleanup,
+        }
+        selection = collect_and_select_winners(
+            root,
+            models=args.models,
+            seeds=args.seeds,
+            stages=stages,
+            run_results=run_results,
+        )
+        independent_rows: list[dict[str, Any]] = []
+        if args.eval_independent and selection['winners']:
+            independent_rows = run_independent_evaluation(
+                root,
+                models=args.models,
+                stages=stages,
+                winners=selection['winners'],
+                pools_evidence=pools_evidence,
+                device=args.device,
+            )
+        generate_v3_reports(
+            root,
+            plan=plan,
+            seed_rows=selection['seed_rows'],
+            stage_rows=selection['stage_rows'],
+            winners=selection['winners'],
+            independent_rows=independent_rows,
+            mps_info=mps_info,
+        )
+        results_dir, archive_dir = write_manifest_and_export(
+            root,
+            plan=plan,
+            batches_manifest=selection['batches_manifest'],
+            status='completed',
+            mps_info=mps_info,
+        )
+        audit_out = run_archive_self_audit(results_dir, archive_dir)
+        if audit_out is not None:
+            atomic_write_json(results_dir / 'report' / 'archive_audit.json', audit_out)
+            print(f'[AUDIT] Archive Audit v1.0 exit_code={audit_out["exit_code"]}', flush=True)
+        passed_cnt = sum(1 for v in run_results.values() if v == 'PASS')
+        print(f'[V3 Pipeline] Finalized: {passed_cnt}/{len(plan["jobs"])} PASS | results={results_dir}', flush=True)
+        return 0
 
     # --launch
     check = run_preflight_check(args)
