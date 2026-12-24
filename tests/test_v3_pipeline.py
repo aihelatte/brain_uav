@@ -67,11 +67,17 @@ class TestV3Pipeline(unittest.TestCase):
             self.assertFalse(root.exists())
             self.assertEqual(plan['format'], 'v2_training_pipeline')
             self.assertEqual(plan['pipeline_generation'], 'v3')
+            self.assertEqual(plan['pipeline_mode'], 'staged')
             self.assertEqual(plan['models'], ['ann', 'snn'])
             self.assertEqual(plan['seeds'], [7, 11, 23, 41])
-            self.assertEqual(len(plan['jobs']), 8)
+            self.assertEqual(len(plan['jobs']), 24)
             self.assertEqual(plan['scenario_config']['target_distance'], 2400.0)
             self.assertEqual(plan['scenario_config']['max_normal_overload_g'], 12.0)
+
+            args_ind = v3.build_parser().parse_args(['--plan', '--mode', 'independent', '--root', str(root)])
+            plan_ind = v3.build_plan(args_ind)
+            self.assertEqual(plan_ind['pipeline_mode'], 'independent')
+            self.assertEqual(len(plan_ind['jobs']), 8)
 
     def test_preflight_check_blocks_busy_gpu_and_missing_expert(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -275,6 +281,133 @@ class TestV3Pipeline(unittest.TestCase):
             for stage in ('easy', 'medium', 'hard'):
                 self.assertEqual(evidence['validation'][stage]['scenario_count'], 2)
                 self.assertEqual(evidence['independent'][stage]['scenario_count'], 2)
+
+    def test_staged_promotion_waves_promote_winners_and_pass_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'v3_staged'
+            root.mkdir()
+            expert_dir = Path(tmp) / 'expert'
+            expert_dir.mkdir()
+            (root / 'pools').mkdir()
+            for st in ('easy', 'medium', 'hard'):
+                (root / 'pools' / f'v2_validation_{st}.json').write_text(f'{{"stage":"{st}"}}\n', encoding='utf-8')
+            v3.atomic_write_json(root / 'pools.json', {'validation_seed': 20260904})
+
+            sessions: list[_FakeMPSSession] = []
+            observed_inits: dict[tuple[str, str, int], str] = {}
+
+            def fake_session_factory(mps_root: Path) -> _FakeMPSSession:
+                s = _FakeMPSSession(mps_root)
+                sessions.append(s)
+                return s
+
+            stage_scores = {
+                ('easy', 'ann', 7): (97, 720.0), ('easy', 'ann', 11): (99, 710.0),
+                ('easy', 'ann', 23): (100, 700.0), ('easy', 'ann', 41): (96, 730.0),
+                ('easy', 'snn', 7): (96, 760.0), ('easy', 'snn', 11): (98, 740.0),
+                ('easy', 'snn', 23): (95, 780.0), ('easy', 'snn', 41): (97, 750.0),
+                ('medium', 'ann', 7): (98, 890.0), ('medium', 'ann', 11): (96, 910.0),
+                ('medium', 'ann', 23): (95, 920.0), ('medium', 'ann', 41): (97, 900.0),
+                ('medium', 'snn', 7): (99, 910.0), ('medium', 'snn', 11): (97, 930.0),
+                ('medium', 'snn', 23): (96, 940.0), ('medium', 'snn', 41): (98, 920.0),
+                ('hard', 'ann', 7): (96, 1060.0), ('hard', 'ann', 11): (98, 1040.0),
+                ('hard', 'ann', 23): (95, 1090.0), ('hard', 'ann', 41): (97, 1050.0),
+                ('hard', 'snn', 7): (97, 1080.0), ('hard', 'snn', 11): (96, 1090.0),
+                ('hard', 'snn', 23): (95, 1100.0), ('hard', 'snn', 41): (99, 1030.0),
+            }
+
+            def fake_popen(cmd, **_kwargs):
+                model = cmd[cmd.index('--model') + 1]
+                seed = int(cmd[cmd.index('--seed') + 1])
+                if 'brain_uav.scripts.train_v2_bc' in cmd:
+                    out_dir = Path(cmd[cmd.index('--output-dir') + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / f'bc_v2_{model}_best.pt').write_bytes(f'bc-{model}-{seed}'.encode())
+                    return _FakeProc(rc=0, ticks_before_exit=2)
+
+                stage = cmd[cmd.index('--stage') + 1]
+                init_ckpt = cmd[cmd.index('--init-checkpoint') + 1]
+                observed_inits[(stage, model, seed)] = init_ckpt
+                out_ckpt = Path(cmd[cmd.index('--output') + 1])
+                metrics_out = Path(cmd[cmd.index('--metrics-out') + 1])
+                out_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                out_ckpt.write_bytes(f'{stage}-{model}-{seed}'.encode())
+                goals, steps = stage_scores[(stage, model, seed)]
+                v3.atomic_write_json(metrics_out, {
+                    'result': {
+                        'passed_validation': True,
+                        'steps': 500000,
+                        'validation_records': [{
+                            'goal_count': goals,
+                            'scenario_count': 100,
+                            'avg_goal_steps': steps,
+                            'outcome_counts': {'goal': goals, 'collision': 100 - goals, 'ground': 0, 'boundary': 0, 'timeout': 0},
+                        }],
+                    }
+                })
+                return _FakeProc(rc=0, ticks_before_exit=2)
+
+            exec_info = v3._run_staged_promotion_jobs(
+                root=root,
+                expert_cluster=expert_dir,
+                models=('ann', 'snn'),
+                seeds=(7, 11, 23, 41),
+                stages=('easy', 'medium', 'hard'),
+                bc_seed=7,
+                parent_checkpoints={'ann': None, 'snn': None},
+                device='cuda',
+                max_workers=8,
+                use_mps=True,
+                session_factory=fake_session_factory,
+                popen_factory=fake_popen,
+                poll_interval_s=0.0,
+            )
+
+            self.assertEqual(len(sessions), 1)
+            self.assertTrue(sessions[0].started)
+            self.assertTrue(sessions[0].stopped)
+            # Easy winners: ann=seed23 (100), snn=seed11 (98)
+            self.assertEqual(exec_info['winners']['easy-ann']['winner_seed'], 23)
+            self.assertEqual(exec_info['winners']['easy-snn']['winner_seed'], 11)
+            # Medium winners: ann=seed7 (98), snn=seed7 (99)
+            self.assertEqual(exec_info['winners']['medium-ann']['winner_seed'], 7)
+            self.assertEqual(exec_info['winners']['medium-snn']['winner_seed'], 7)
+            # Hard winners: ann=seed11 (98), snn=seed41 (99)
+            self.assertEqual(exec_info['winners']['hard-ann']['winner_seed'], 11)
+            self.assertEqual(exec_info['winners']['hard-snn']['winner_seed'], 41)
+
+            # Verify every Medium seed initialized from winners/easy-{model}.pt, and Hard from winners/medium-{model}.pt
+            for s in (7, 11, 23, 41):
+                self.assertTrue(observed_inits[('medium', 'ann', s)].replace('\\', '/').endswith('winners/easy-ann.pt'))
+                self.assertTrue(observed_inits[('medium', 'snn', s)].replace('\\', '/').endswith('winners/easy-snn.pt'))
+                self.assertTrue(observed_inits[('hard', 'ann', s)].replace('\\', '/').endswith('winners/medium-ann.pt'))
+                self.assertTrue(observed_inits[('hard', 'snn', s)].replace('\\', '/').endswith('winners/medium-snn.pt'))
+
+            args = v3.build_parser().parse_args([
+                '--plan', '--mode', 'staged', '--root', str(root), '--run-label', 'unit_test_staged', '--export-winner-pt',
+            ])
+            plan = v3.build_plan(args)
+            v3.generate_v3_reports(
+                root,
+                plan=plan,
+                seed_rows=exec_info['seed_rows'],
+                stage_rows=exec_info['stage_rows'],
+                winners=exec_info['winners'],
+                independent_rows=[],
+                mps_info=exec_info['mps'],
+            )
+            results_dir, archive_dir = v3.write_manifest_and_export(
+                root,
+                plan=plan,
+                batches_manifest=exec_info['batches_manifest'],
+                status='completed',
+                mps_info=exec_info['mps'],
+            )
+            audit_out = v3.run_archive_self_audit(results_dir, archive_dir)
+            self.assertIsNotNone(audit_out)
+            self.assertEqual(audit_out['exit_code'], 0, msg=str(audit_out))
+            self.assertEqual(audit_out['report']['archive_status'], 'checked')
+            self.assertTrue(audit_out['report']['all_listed_files_verified'])
 
     def test_v2_defaults_untouched(self) -> None:
         cfg = ScenarioConfig()

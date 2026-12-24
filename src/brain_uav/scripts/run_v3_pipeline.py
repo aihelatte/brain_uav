@@ -85,9 +85,12 @@ def _link_or_copy(source: Path, target: Path) -> None:
         shutil.copyfile(source, target)
 
 
-def _resolve_stages(max_stage: str) -> tuple[str, ...]:
-    idx = ALL_STAGES.index(max_stage)
-    return ALL_STAGES[: idx + 1]
+def _resolve_stages(max_stage: str, start_stage: str = 'easy') -> tuple[str, ...]:
+    start_idx = ALL_STAGES.index(start_stage)
+    end_idx = ALL_STAGES.index(max_stage)
+    if start_idx > end_idx:
+        raise ValueError(f'start_stage ({start_stage}) cannot come after max_stage ({max_stage}).')
+    return ALL_STAGES[start_idx : end_idx + 1]
 
 
 def _resolve_expert_cluster(path: Path) -> Path:
@@ -100,24 +103,41 @@ def _default_run_root(run_label: str) -> Path:
 
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
-    stages = list(_resolve_stages(args.max_stage))
+    start_stage = getattr(args, 'start_stage', 'easy')
+    pipeline_mode = getattr(args, 'mode', 'staged')
+    stages = list(_resolve_stages(args.max_stage, start_stage))
     models = list(args.models)
     seeds = [int(s) for s in args.seeds]
-    jobs = [
-        {
-            'id': f'{model}_seed{seed}',
-            'model': model,
-            'seed': seed,
-            'stages': stages,
-            'bc_dir': f'runs/bc_{model}_seed{seed}',
-            'td3_dir': f'runs/td3_{model}_seed{seed}',
-        }
-        for seed in seeds
-        for model in models
-    ]
+    if pipeline_mode == 'staged':
+        jobs = [
+            {
+                'id': f'{stage}_{model}_seed{seed}',
+                'stage': stage,
+                'model': model,
+                'seed': seed,
+                'stage_dir': f'runs/{stage}_{model}_seed{seed}',
+            }
+            for stage in stages
+            for seed in seeds
+            for model in models
+        ]
+    else:
+        jobs = [
+            {
+                'id': f'{model}_seed{seed}',
+                'model': model,
+                'seed': seed,
+                'stages': stages,
+                'bc_dir': f'runs/bc_{model}_seed{seed}',
+                'td3_dir': f'runs/td3_{model}_seed{seed}',
+            }
+            for seed in seeds
+            for model in models
+        ]
     return {
         'format': 'v2_training_pipeline',
         'pipeline_generation': 'v3',
+        'pipeline_mode': pipeline_mode,
         'format_version': 1,
         'scenario_preset': 'upgraded_preset',
         'scenario_config': scenario_config_snapshot(ScenarioConfig.upgraded_preset()),
@@ -126,7 +146,11 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         'expert_cluster': str(_resolve_expert_cluster(args.expert_cluster)),
         'models': models,
         'seeds': seeds,
+        'start_stage': start_stage,
         'stages': stages,
+        'bc_seed': int(getattr(args, 'bc_seed', 7)),
+        'parent_ann': str(args.parent_ann) if getattr(args, 'parent_ann', None) else None,
+        'parent_snn': str(args.parent_snn) if getattr(args, 'parent_snn', None) else None,
         'max_workers': int(args.max_workers),
         'device': args.device,
         'use_mps': bool(args.mps),
@@ -223,6 +247,17 @@ def run_preflight_check(
 
     if args.root.exists() and any(args.root.iterdir()):
         errors.append(f'Refusing to overwrite non-empty output root: {args.root}')
+
+    start_stage = getattr(args, 'start_stage', 'easy')
+    if getattr(args, 'mode', 'staged') == 'staged' and start_stage != 'easy':
+        for model in args.models:
+            parent_path = getattr(args, f'parent_{model}', None)
+            if parent_path is None:
+                errors.append(f'start_stage={start_stage} requires --parent-{model} checkpoint.')
+            else:
+                resolved_p = parent_path if parent_path.is_absolute() else (REPO_ROOT / parent_path)
+                if not resolved_p.is_file():
+                    errors.append(f'Missing --parent-{model} checkpoint: {resolved_p}')
 
     return {'ok': not errors, 'errors': errors, 'info': info}
 
@@ -565,6 +600,504 @@ def _run_concurrent_jobs(
     }
 
 
+def _extract_single_stage_metrics_row(
+    stage_dir: Path,
+    *,
+    model: str,
+    seed: int,
+    stage: str,
+    metrics_path: Path,
+    ckpt_path: Path,
+) -> dict[str, Any]:
+    """Extract standardized stage metrics row from a train_v2_td3 metrics JSON."""
+
+    data: dict[str, Any] = {}
+    if metrics_path.is_file():
+        try:
+            data = json.loads(metrics_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            data = {}
+    res = data.get('result') if isinstance(data.get('result'), dict) else {}
+    val_records = res.get('validation_records') if isinstance(res.get('validation_records'), list) else []
+    last_val = val_records[-1] if val_records else {}
+    scenarios = last_val.get('scenarios') if isinstance(last_val.get('scenarios'), list) else []
+    goal_steps = [float(s['episode_length']) for s in scenarios if s.get('outcome') == 'goal']
+    goal_returns = [float(s['episode_return']) for s in scenarios if s.get('outcome') == 'goal']
+    avg_goal_steps = last_val.get('avg_goal_steps')
+    if avg_goal_steps is None and goal_steps:
+        avg_goal_steps = round(statistics.mean(goal_steps), 2)
+    avg_goal_return = last_val.get('avg_goal_return')
+    if avg_goal_return is None and goal_returns:
+        avg_goal_return = round(statistics.mean(goal_returns), 2)
+
+    counts = last_val.get('outcome_counts') if isinstance(last_val.get('outcome_counts'), dict) else {}
+    goal_count = last_val.get('goal_count')
+    if goal_count is None and 'goal' in counts:
+        goal_count = int(counts['goal'])
+    scenario_count = last_val.get('scenario_count', DEFAULT_SCENARIO_COUNT)
+    goal_rate = (float(goal_count) / float(scenario_count)) if (goal_count is not None and scenario_count) else None
+    passed = bool(res.get('passed_validation') is True)
+    return {
+        'model': model,
+        'seed': int(seed),
+        'stage': stage,
+        'passed': passed,
+        'steps': res.get('steps') or res.get('stage_steps'),
+        'goal_count': goal_count,
+        'scenario_count': scenario_count,
+        'goal_rate': goal_rate,
+        'avg_goal_steps': avg_goal_steps,
+        'avg_goal_return': avg_goal_return,
+        'collision_count': counts.get('collision', last_val.get('collision_count')),
+        'ground_count': counts.get('ground', last_val.get('ground_count')),
+        'boundary_count': counts.get('boundary', last_val.get('boundary_count')),
+        'timeout_count': counts.get('timeout', last_val.get('timeout_count')),
+        'checkpoint': str(ckpt_path) if ckpt_path.is_file() else None,
+        'source_summary': f'runs/{stage_dir.name}/{metrics_path.name}',
+    }
+
+
+def _select_batch_winner(
+    *,
+    winners_dir: Path,
+    stage: str,
+    model: str,
+    candidates: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Select one winner checkpoint for (stage, model) and write selection JSON."""
+
+    winners_dir.mkdir(parents=True, exist_ok=True)
+    batch = f'{stage}-{model}'
+    passed_cands = [c for c in candidates if c['passed'] and c['checkpoint']]
+    passed_cands.sort(
+        key=lambda c: (
+            -(c['goal_count'] if c['goal_count'] is not None else -1),
+            (c['avg_goal_steps'] if c['avg_goal_steps'] is not None else 1e18),
+            int(c['seed']),
+        )
+    )
+    selection_path = winners_dir / f'{batch}.selection.json'
+    if passed_cands:
+        winner = passed_cands[0]
+        src_ckpt = Path(winner['checkpoint'])
+        dst_ckpt = winners_dir / f'{batch}.pt'
+        _link_or_copy(src_ckpt, dst_ckpt)
+        ckpt_hash = file_sha256(dst_ckpt)
+        selection_payload = {
+            'batch': batch,
+            'stage': stage,
+            'model': model,
+            'status': 'promoted',
+            'winner_seed': int(winner['seed']),
+            'winner_goal_count': winner['goal_count'],
+            'winner_goal_rate': winner['goal_rate'],
+            'winner_avg_goal_steps': winner['avg_goal_steps'],
+            'checkpoint': f'winners/{dst_ckpt.name}',
+            'checkpoint_sha256': ckpt_hash,
+            'source_checkpoint': str(src_ckpt.relative_to(winners_dir.parent).as_posix())
+            if winners_dir.parent in src_ckpt.parents else str(src_ckpt),
+            'candidates': [
+                {
+                    'seed': int(c['seed']),
+                    'passed': bool(c['passed']),
+                    'goal_count': c['goal_count'],
+                    'avg_goal_steps': c['avg_goal_steps'],
+                }
+                for c in candidates
+            ],
+        }
+        atomic_write_json(selection_path, selection_payload)
+        sel_hash = file_sha256(selection_path)
+        manifest_entry = {
+            'status': 'promoted',
+            'winner_seed': int(winner['seed']),
+            'selection': f'winners/{selection_path.name}',
+            'selection_sha256': sel_hash,
+            'checkpoint': f'winners/{dst_ckpt.name}',
+            'checkpoint_sha256': ckpt_hash,
+        }
+        return selection_payload, manifest_entry
+
+    selection_payload = {
+        'batch': batch,
+        'stage': stage,
+        'model': model,
+        'status': 'no_formal_pass',
+        'winner_seed': None,
+        'candidates': [
+            {
+                'seed': int(c['seed']),
+                'passed': bool(c['passed']),
+                'goal_count': c['goal_count'],
+                'avg_goal_steps': c['avg_goal_steps'],
+            }
+            for c in candidates
+        ],
+    }
+    atomic_write_json(selection_path, selection_payload)
+    sel_hash = file_sha256(selection_path)
+    manifest_entry = {
+        'status': 'no_formal_pass',
+        'selection': f'winners/{selection_path.name}',
+        'selection_sha256': sel_hash,
+    }
+    return None, manifest_entry
+
+
+def _run_staged_promotion_jobs(
+    *,
+    root: Path,
+    expert_cluster: Path,
+    models: Sequence[str],
+    seeds: Sequence[int],
+    stages: Sequence[str],
+    bc_seed: int,
+    parent_checkpoints: dict[str, Path | None],
+    device: str,
+    max_workers: int,
+    use_mps: bool,
+    session_factory: Callable[[Path], Any] = MPSSession,
+    popen_factory: Callable[..., Any] = subprocess.Popen,
+    poll_interval_s: float = 2.0,
+) -> dict[str, Any]:
+    """V2-style staged promotion: 4 seeds/model per wave -> pick best winner -> promote to next stage."""
+
+    logs_dir = root / 'logs'
+    runs_dir = root / 'runs'
+    winners_dir = root / 'winners'
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    winners_dir.mkdir(parents=True, exist_ok=True)
+
+    records: dict[str, dict[str, Any]] = {}
+    results: dict[str, str] = {}
+    stage_rows: list[dict[str, Any]] = []
+    winners_info: dict[str, dict[str, Any]] = {}
+    batches_manifest: dict[str, Any] = {}
+    drain = False
+
+    def _handle_signal(_signum, _frame):
+        nonlocal drain
+        drain = True
+
+    old_handlers: dict[int, Any] = {}
+    for sig_name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                old_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                pass
+
+    def _save_status() -> None:
+        atomic_write_json(
+            root / 'status.json',
+            {
+                'updated_at': datetime.now().isoformat(timespec='seconds'),
+                'pipeline_mode': 'staged',
+                'use_mps': use_mps,
+                'processes': records,
+                'results': results,
+                'batches': batches_manifest,
+            },
+        )
+
+    base_env = dict(os.environ)
+    src_path = str(REPO_ROOT / 'src')
+    prev_py = base_env.get('PYTHONPATH', '')
+    base_env['PYTHONPATH'] = src_path if not prev_py else f'{src_path}{os.pathsep}{prev_py}'
+    base_env['PYTHONUNBUFFERED'] = '1'
+    base_env['PYTHONDONTWRITEBYTECODE'] = '1'
+
+    session = session_factory(root / 'mps') if use_mps else None
+    worker_env = dict(base_env)
+    mps_info: dict[str, Any] = {'enabled': use_mps, 'stopped': None}
+
+    def _run_wave(wave_name: str, wave_specs: list[dict[str, Any]]) -> dict[str, int]:
+        """Run one wave of concurrent subprocesses under the shared MPS session."""
+
+        queue = list(wave_specs)
+        active: dict[str, tuple[Any, float, dict[str, Any]]] = {}
+        exit_codes: dict[str, int] = {}
+
+        try:
+            while queue or active:
+                while not drain and queue and len(active) < max_workers:
+                    spec = queue.pop(0)
+                    key = spec['key']
+                    log_path = logs_dir / f'{key}.log'
+                    log_file = log_path.open('w', encoding='utf-8')
+                    try:
+                        popen_kwargs: dict[str, Any] = {
+                            'env': worker_env,
+                            'stdin': subprocess.DEVNULL,
+                            'stdout': log_file,
+                            'stderr': subprocess.STDOUT,
+                        }
+                        if os.name != 'nt':
+                            popen_kwargs['start_new_session'] = True
+                        proc = popen_factory(spec['cmd'], **popen_kwargs)
+                    finally:
+                        log_file.close()
+
+                    active[key] = (proc, time.monotonic(), spec)
+                    if session is not None:
+                        session.register({key: proc})
+                    records[key] = {
+                        'pid': proc.pid,
+                        'wave': wave_name,
+                        'model': spec['model'],
+                        'seed': spec['seed'],
+                        'stage': spec.get('stage', 'bc'),
+                        'mps_server': None,
+                        'exit_code': None,
+                        'log': f'logs/{key}.log',
+                    }
+                    print(f'[{time.strftime("%H:%M:%S")}] [{wave_name}] START {key} pid={proc.pid}', flush=True)
+                    _save_status()
+
+                if session is not None and not drain:
+                    unverified = [
+                        (key, proc, started_at)
+                        for key, (proc, started_at, _) in active.items()
+                        if records[key]['mps_server'] is None and proc.poll() is None
+                    ]
+                    if unverified:
+                        clients = session.clients()
+                        for key, proc, started_at in unverified:
+                            if proc.pid in clients and proc.poll() is None:
+                                records[key]['mps_server'] = clients[proc.pid]
+                                print(
+                                    f'[{time.strftime("%H:%M:%S")}] [{wave_name}] MPS VERIFIED '
+                                    f'{key} pid={proc.pid} server={clients[proc.pid]}',
+                                    flush=True,
+                                )
+                                _save_status()
+                            elif time.monotonic() - started_at > 180 and not records[key].get('warned'):
+                                print(f'[WARN] MPS membership still unconfirmed for {key} pid={proc.pid}', flush=True)
+                                records[key]['warned'] = True
+
+                for key, (proc, _started_at, _spec) in list(active.items()):
+                    rc = proc.poll()
+                    if rc is None:
+                        continue
+                    del active[key]
+                    records[key]['exit_code'] = int(rc)
+                    exit_codes[key] = int(rc)
+                    print(f'[{time.strftime("%H:%M:%S")}] [{wave_name}] DONE  {key} (rc={rc})', flush=True)
+                    _save_status()
+
+                if active:
+                    time.sleep(poll_interval_s)
+        finally:
+            for proc, _started_at, _spec in active.values():
+                proc.wait()
+
+        return exit_codes
+
+    active_parents: dict[str, Path | None] = {m: parent_checkpoints.get(m) for m in models}
+
+    try:
+        if session is not None:
+            session.start()
+            worker_env.update({
+                'CUDA_MPS_PIPE_DIRECTORY': str(session.pipe),
+                'CUDA_MPS_LOG_DIRECTORY': str(session.root / 'logs'),
+            })
+            mps_info['daemon_pid'] = session.daemon_pid
+            mps_info['pipe_directory'] = str(session.pipe)
+            print(
+                f'[{time.strftime("%H:%M:%S")}] Private MPS started '
+                f'daemon_pid={session.daemon_pid} pipe={session.pipe}',
+                flush=True,
+            )
+
+        # Wave 0: BC initialization (only for models without an external parent checkpoint)
+        bc_specs: list[dict[str, Any]] = []
+        for model in models:
+            if active_parents[model] is not None:
+                print(f'[Wave BC] Reusing provided parent for {model}: {active_parents[model]}', flush=True)
+                continue
+            key = f'bc_{model}_seed{bc_seed}'
+            bc_dir = runs_dir / key
+            cmd = [
+                sys.executable, '-u', '-B', '-m',
+                'brain_uav.scripts.train_v2_bc',
+                '--trajectory-cluster', str(expert_cluster),
+                '--output-dir', str(bc_dir),
+                '--model', model,
+                '--seed', str(bc_seed),
+                '--device', device,
+            ]
+            bc_specs.append({'key': key, 'model': model, 'seed': bc_seed, 'stage': 'bc', 'cmd': cmd, 'out_dir': bc_dir})
+
+        if bc_specs and not drain:
+            bc_rcs = _run_wave('Wave-BC', bc_specs)
+            for spec in bc_specs:
+                key = spec['key']
+                model = spec['model']
+                best_ckpt = spec['out_dir'] / f'bc_v2_{model}_best.pt'
+                verified = (not use_mps) or (records.get(key, {}).get('mps_server') is not None)
+                if bc_rcs.get(key) == 0 and best_ckpt.is_file() and best_ckpt.stat().st_size > 0 and verified:
+                    active_parents[model] = best_ckpt
+                    results[key] = 'PASS'
+                else:
+                    active_parents[model] = None
+                    results[key] = 'BC_ERROR' if verified else 'BC_MPS_UNVERIFIED'
+            _save_status()
+
+        # Wave 1..K: Stage-by-stage promotion (Easy -> Medium -> Hard)
+        for stage in stages:
+            if drain:
+                break
+            wave_specs: list[dict[str, Any]] = []
+            for model in models:
+                parent_ckpt = active_parents.get(model)
+                batch = f'{stage}-{model}'
+                if parent_ckpt is None:
+                    batches_manifest[batch] = {'status': 'blocked_by_no_formal_pass'}
+                    print(f'[Wave-{stage}] Skipping {batch}: no promoted parent checkpoint.', flush=True)
+                    continue
+                for seed in seeds:
+                    key = f'{stage}_{model}_seed{seed}'
+                    stage_dir = runs_dir / key
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    prefix = 'v2_snn_td3' if model == 'snn' else 'v2_td3'
+                    ckpt_path = stage_dir / f'{prefix}_{stage}.pt'
+                    metrics_path = stage_dir / f'{prefix}_{stage}_metrics.json'
+                    pool_path = root / 'pools' / f'v2_validation_{stage}.json'
+                    cmd = [
+                        sys.executable, '-u', '-B', '-m',
+                        'brain_uav.scripts.train_v2_td3',
+                        '--stage', stage,
+                        '--init-checkpoint', str(parent_ckpt),
+                        '--output', str(ckpt_path),
+                        '--metrics-out', str(metrics_path),
+                        '--validation-pool', str(pool_path),
+                        '--model', model,
+                        '--seed', str(seed),
+                        '--device', device,
+                        '--periodic-snapshot-interval-steps', '150000',
+                    ]
+                    wave_specs.append({
+                        'key': key,
+                        'model': model,
+                        'seed': int(seed),
+                        'stage': stage,
+                        'cmd': cmd,
+                        'stage_dir': stage_dir,
+                        'ckpt_path': ckpt_path,
+                        'metrics_path': metrics_path,
+                    })
+
+            if not wave_specs:
+                continue
+
+            wave_rcs = _run_wave(f'Wave-{stage}', wave_specs)
+
+            # Collect this wave's results and promote the best winner per model
+            for model in models:
+                model_specs = [s for s in wave_specs if s['model'] == model]
+                if not model_specs:
+                    continue
+                batch = f'{stage}-{model}'
+                candidates: list[dict[str, Any]] = []
+                for spec in model_specs:
+                    key = spec['key']
+                    rc = wave_rcs.get(key)
+                    verified = (not use_mps) or (records.get(key, {}).get('mps_server') is not None)
+                    row = _extract_single_stage_metrics_row(
+                        spec['stage_dir'],
+                        model=model,
+                        seed=spec['seed'],
+                        stage=stage,
+                        metrics_path=spec['metrics_path'],
+                        ckpt_path=spec['ckpt_path'],
+                    )
+                    if not verified:
+                        row['passed'] = False
+                        results[key] = 'TD3_MPS_UNVERIFIED'
+                    elif rc == 0 and row['passed']:
+                        results[key] = 'PASS'
+                    elif rc == 1:
+                        results[key] = f'NOT_PASSED_{stage}'
+                    else:
+                        results[key] = 'TD3_ERROR'
+                    stage_rows.append(row)
+                    candidates.append(row)
+
+                winner_payload, manifest_entry = _select_batch_winner(
+                    winners_dir=winners_dir,
+                    stage=stage,
+                    model=model,
+                    candidates=candidates,
+                )
+                batches_manifest[batch] = manifest_entry
+                if winner_payload is not None:
+                    winners_info[batch] = winner_payload
+                    active_parents[model] = root / winner_payload['checkpoint']
+                    print(
+                        f'[{time.strftime("%H:%M:%S")}] [PROMOTE] {batch} -> '
+                        f'winner=seed{winner_payload["winner_seed"]} '
+                        f'(goal={winner_payload["winner_goal_count"]}/100, '
+                        f'avg_steps={winner_payload["winner_avg_goal_steps"]})',
+                        flush=True,
+                    )
+                else:
+                    active_parents[model] = None
+                    print(f'[{time.strftime("%H:%M:%S")}] [NO_PASS] {batch} -> no formal pass.', flush=True)
+            _save_status()
+    finally:
+        if session is not None and session.started:
+            cleanup = session.finish()
+            mps_info['cleanup'] = cleanup
+            mps_info['stopped'] = bool(cleanup.get('stopped'))
+            atomic_write_json(root / 'mps' / 'session.json', cleanup)
+            if not mps_info['stopped']:
+                raise RuntimeError(f'MPS shutdown unconfirmed: {cleanup.get("cleanup_error")}')
+            print(f'[{time.strftime("%H:%M:%S")}] Private MPS safely stopped.', flush=True)
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+    # Build seed_rows summary table for reporting
+    seed_rows: list[dict[str, Any]] = []
+    for model in models:
+        for seed in seeds:
+            per_stage = {
+                s: next((r for r in stage_rows if r['model'] == model and r['seed'] == int(seed) and r['stage'] == s), None)
+                for s in stages
+            }
+            final_stage = stages[-1]
+            final_row = per_stage.get(final_stage)
+            final_key = f'{final_stage}_{model}_seed{seed}'
+            seed_rows.append({
+                'model': model,
+                'seed': int(seed),
+                'status': results.get(final_key, 'BLOCKED' if final_row is None else ('PASS' if final_row['passed'] else f'NOT_PASSED_{final_stage}')),
+                'passed_curriculum': bool(final_row is not None and final_row['passed']),
+                'failed_stage': None if (final_row is not None and final_row['passed']) else next(
+                    (s for s in stages if per_stage[s] is None or not per_stage[s]['passed']), final_stage
+                ),
+                'completed_stages': sum(1 for s in stages if per_stage[s] is not None),
+                **{f'{s}_goal_count': (per_stage[s]['goal_count'] if per_stage[s] is not None else None) for s in stages},
+            })
+
+    return {
+        'processes': records,
+        'results': results,
+        'mps': mps_info,
+        'drained': drain,
+        'seed_rows': seed_rows,
+        'stage_rows': stage_rows,
+        'winners': winners_info,
+        'batches_manifest': batches_manifest,
+    }
+
+
 def _extract_stage_row(td3_dir: Path, model: str, seed: int, entry: dict[str, Any]) -> dict[str, Any]:
     val = entry.get('validation_result') or {}
     stage = str(entry['stage'])
@@ -767,6 +1300,11 @@ def run_independent_evaluation(
         for stage in stages:
             ind_pool_info = pools_evidence['independent'][stage]
             ind_pool = load_v2_validation_pool(root / ind_pool_info['path'], expected_level=stage)
+            print(
+                f'[INDEPENDENT] Evaluating {model.upper()} (seed{winner["winner_seed"]}) '
+                f'on {stage} ({len(ind_pool.scenarios)} scenarios)...',
+                flush=True,
+            )
             eval_result = evaluate_v2_fixed_validation(
                 frozen['actor'],
                 ind_pool,
@@ -789,6 +1327,24 @@ def run_independent_evaluation(
             counts = eval_result.get('outcome_counts', {})
             scenario_count = int(eval_result.get('scenario_count', len(ind_pool.scenarios)))
             goal_count = int(counts.get('goal', 0))
+            sc_list = eval_result.get('scenarios') if isinstance(eval_result.get('scenarios'), list) else []
+            goal_steps = [float(s['episode_length']) for s in sc_list if s.get('outcome') == 'goal']
+            goal_returns = [float(s['episode_return']) for s in sc_list if s.get('outcome') == 'goal']
+            term_dists = [float(s['terminal_goal_distance']) for s in sc_list if 'terminal_goal_distance' in s]
+            avg_goal_steps = eval_result.get('avg_goal_steps')
+            if avg_goal_steps is None and goal_steps:
+                avg_goal_steps = round(statistics.mean(goal_steps), 1)
+            avg_goal_return = eval_result.get('avg_goal_return')
+            if avg_goal_return is None and goal_returns:
+                avg_goal_return = round(statistics.mean(goal_returns), 1)
+            avg_range_km = round(avg_goal_steps * 2.5, 1) if avg_goal_steps is not None else None
+            mean_term_dist_km = round(statistics.mean(term_dists), 1) if term_dists else None
+            print(
+                f'[INDEPENDENT] {model.upper()} {stage} -> {goal_count}/{scenario_count} '
+                f'({(goal_count / scenario_count * 100.0) if scenario_count else 0.0:.1f}%) | '
+                f'avg_T={avg_goal_steps}s | avg_range={avg_range_km}km | mean_term_d={mean_term_dist_km}km',
+                flush=True,
+            )
             rows.append({
                 'model': model,
                 'stage': stage,
@@ -800,8 +1356,10 @@ def run_independent_evaluation(
                 'ground_count': int(counts.get('ground', 0)),
                 'boundary_count': int(counts.get('boundary', 0)),
                 'timeout_count': int(counts.get('timeout', 0)),
-                'avg_goal_steps': eval_result.get('avg_goal_steps'),
-                'avg_goal_return': eval_result.get('avg_goal_return'),
+                'avg_goal_steps': avg_goal_steps,
+                'avg_range_km': avg_range_km,
+                'mean_term_dist_km': mean_term_dist_km,
+                'avg_goal_return': avg_goal_return,
                 'report_file': f'independent/{out_json.name}',
             })
 
@@ -899,8 +1457,9 @@ def generate_v3_reports(
     lines = [
         f'# V3 多种子训练与评估汇总报告 ({plan["run_label"]})',
         '',
+        f'- 管线模式：`{plan.get("pipeline_mode", "independent")}`（`staged`=V2 波次晋级选优，`independent`=独立全链路）',
         f'- 场景预设：`ScenarioConfig.upgraded_preset()`（目标距离 `2400 km`，上限 `1500 s`，`12g` 物理约束）',
-        f'- 模型与种子：`{", ".join(models)}` × `{plan["seeds"]}`（共 `{len(plan["jobs"])}` 条完整链路）',
+        f'- 模型与种子：`{", ".join(models)}` × `{plan["seeds"]}`，阶段：`{" → ".join(stages)}`',
         f'- 并发与 MPS：`max_workers={plan["max_workers"]}`，私有 MPS=`{mps_info.get("enabled")}`，安全关闭=`{mps_info.get("stopped")}`',
         '',
         '## 一、ANN vs SNN 多种子汇总（固定验证集，100 场景/阶段）',
@@ -939,14 +1498,16 @@ def generate_v3_reports(
             '',
             '## 三、独立盲测评估（Disjoint Independent Pools, 100 场景/阶段）',
             '',
-            '| 模型 | 冠军 Seed | 评估阶段 | 成功数 | 成功率 | 平均成功步数 | 碰撞 | 触地 | 越界 | 超时 |',
-            '|---|---:|---|---:|---:|---:|---:|---:|---:|---:|',
+            '| 模型 | 冠军 Seed | 评估阶段 | 成功数 | 成功率 | 平均飞行时间 | 平均航程 | 平均末端距目标 | 碰撞 | 触地 | 越界 | 超时 |',
+            '|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
         ])
         for r in independent_rows:
-            avg_st = f'{r["avg_goal_steps"]:.1f}' if r.get('avg_goal_steps') is not None else '-'
+            avg_st = f'{r["avg_goal_steps"]:.1f}s' if r.get('avg_goal_steps') is not None else '-'
+            avg_rg = f'{r["avg_range_km"]:.1f}km' if r.get('avg_range_km') is not None else '-'
+            term_d = f'{r["mean_term_dist_km"]:.1f}km' if r.get('mean_term_dist_km') is not None else '-'
             lines.append(
                 f'| {r["model"].upper()} | {r["winner_seed"]} | {r["stage"]} | '
-                f'{r["goal_count"]}/{r["scenario_count"]} | {r["goal_rate"]*100:.1f}% | {avg_st} | '
+                f'{r["goal_count"]}/{r["scenario_count"]} | {r["goal_rate"]*100:.1f}% | {avg_st} | {avg_rg} | {term_d} | '
                 f'{r["collision_count"]} | {r["ground_count"]} | {r["boundary_count"]} | {r["timeout_count"]} |'
             )
 
@@ -1108,12 +1669,18 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument('--launch', action='store_true', help='Execute the full V3 training pipeline.')
     mode.add_argument('--finalize', action='store_true', help='Finalize an already-trained --root (winner selection, independent eval, report, split export, audit).')
 
+    parser.add_argument('--mode', choices=('staged', 'independent'), default='staged',
+                        help='staged: V2-style wave promotion (4 seeds -> pick winner -> next stage); independent: 4 full chains.')
     parser.add_argument('--root', type=Path, default=None, help='Output root directory for this run.')
-    parser.add_argument('--run-label', type=str, default='v3_2400km_12g_4seed', help='Label used for split export folders.')
+    parser.add_argument('--run-label', type=str, default='v3_2400km_12g_staged', help='Label used for split export folders.')
     parser.add_argument('--expert-cluster', type=Path, default=DEFAULT_EXPERT_CLUSTER, help='Path to V3 expert_clusters directory.')
     parser.add_argument('--models', nargs='+', choices=('ann', 'snn'), default=list(DEFAULT_MODELS))
     parser.add_argument('--seeds', nargs='+', type=int, default=list(DEFAULT_SEEDS))
+    parser.add_argument('--start-stage', choices=ALL_STAGES, default='easy', help='Starting curriculum stage (staged mode).')
     parser.add_argument('--max-stage', choices=ALL_STAGES, default='hard')
+    parser.add_argument('--bc-seed', type=int, default=7, help='BC initialization seed for staged mode (when --parent-* not set).')
+    parser.add_argument('--parent-ann', type=Path, default=None, help='Optional existing parent checkpoint for ANN (BC or prior stage winner).')
+    parser.add_argument('--parent-snn', type=Path, default=None, help='Optional existing parent checkpoint for SNN (BC or prior stage winner).')
     parser.add_argument('--max-workers', type=int, default=8, help='Max concurrent BC/TD3 jobs (default: 8).')
     parser.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     parser.add_argument('--mps', action=argparse.BooleanOptionalAction, default=True, help='Use private NVIDIA MPS service (default: on).')
@@ -1217,16 +1784,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan = build_plan(args)
     root = args.root
     root.mkdir(parents=True, exist_ok=False)
-    stages = _resolve_stages(args.max_stage)
+    stages = _resolve_stages(args.max_stage, args.start_stage)
+    pool_stages = _resolve_stages(args.max_stage, 'easy')
     expert_dir = _resolve_expert_cluster(args.expert_cluster)
     cluster = load_v2_bc_trajectory_cluster(expert_dir)
     scenario_cfg = ScenarioConfig.upgraded_preset()
 
-    print(f'[V3 Pipeline] Root: {root}', flush=True)
+    print(f'[V3 Pipeline] Mode={args.mode} | Root: {root}', flush=True)
     pools_evidence = prepare_v3_pools(
         root,
         scenario_config=scenario_cfg,
-        stages=stages,
+        stages=pool_stages,
         validation_seed=args.validation_seed,
         independent_seed=args.independent_seed,
         scenario_count=args.scenario_count,
@@ -1235,32 +1803,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_independent=bool(args.eval_independent),
     )
 
-    exec_info = _run_concurrent_jobs(
-        root=root,
-        expert_cluster=expert_dir,
-        models=args.models,
-        seeds=args.seeds,
-        max_stage=args.max_stage,
-        validation_seed=args.validation_seed,
-        device=args.device,
-        max_workers=args.max_workers,
-        use_mps=bool(args.mps),
-    )
-
-    selection = collect_and_select_winners(
-        root,
-        models=args.models,
-        seeds=args.seeds,
-        stages=stages,
-        run_results=exec_info['results'],
-    )
+    if args.mode == 'staged':
+        parent_ckpts: dict[str, Path | None] = {}
+        for m in args.models:
+            p_arg = getattr(args, f'parent_{m}', None)
+            parent_ckpts[m] = (p_arg if p_arg.is_absolute() else (REPO_ROOT / p_arg)) if p_arg is not None else None
+        exec_info = _run_staged_promotion_jobs(
+            root=root,
+            expert_cluster=expert_dir,
+            models=args.models,
+            seeds=args.seeds,
+            stages=stages,
+            bc_seed=args.bc_seed,
+            parent_checkpoints=parent_ckpts,
+            device=args.device,
+            max_workers=args.max_workers,
+            use_mps=bool(args.mps),
+        )
+        selection = {
+            'seed_rows': exec_info['seed_rows'],
+            'stage_rows': exec_info['stage_rows'],
+            'winners': exec_info['winners'],
+            'batches_manifest': exec_info['batches_manifest'],
+        }
+    else:
+        exec_info = _run_concurrent_jobs(
+            root=root,
+            expert_cluster=expert_dir,
+            models=args.models,
+            seeds=args.seeds,
+            max_stage=args.max_stage,
+            validation_seed=args.validation_seed,
+            device=args.device,
+            max_workers=args.max_workers,
+            use_mps=bool(args.mps),
+        )
+        selection = collect_and_select_winners(
+            root,
+            models=args.models,
+            seeds=args.seeds,
+            stages=stages,
+            run_results=exec_info['results'],
+        )
 
     independent_rows: list[dict[str, Any]] = []
     if args.eval_independent and selection['winners']:
         independent_rows = run_independent_evaluation(
             root,
             models=args.models,
-            stages=stages,
+            stages=pool_stages,
             winners=selection['winners'],
             pools_evidence=pools_evidence,
             device=args.device,
@@ -1276,7 +1867,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         mps_info=exec_info['mps'],
     )
 
-    all_passed = all(v == 'PASS' for v in exec_info['results'].values()) and len(exec_info['results']) == len(plan['jobs'])
+    final_stage = stages[-1]
+    all_models_promoted = all(f'{final_stage}-{m}' in selection['winners'] for m in args.models)
     final_status = 'incomplete' if exec_info['drained'] else 'completed'
     results_dir, archive_dir = write_manifest_and_export(
         root,
@@ -1292,9 +1884,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         atomic_write_json(results_dir / 'report' / 'archive_audit.json', audit_out)
         print(f'[AUDIT] Archive Audit v1.0 exit_code={audit_out["exit_code"]}', flush=True)
 
-    passed_cnt = sum(1 for v in exec_info['results'].values() if v == 'PASS')
-    print(f'[V3 Pipeline] Completed: {passed_cnt}/{len(plan["jobs"])} PASS | results={results_dir}', flush=True)
-    return 0 if all_passed else 1
+    promoted_list = [m for m in args.models if f'{final_stage}-{m}' in selection['winners']]
+    print(
+        f'[V3 Pipeline] Completed ({args.mode}): final winners={promoted_list}/{list(args.models)} '
+        f'| results={results_dir}',
+        flush=True,
+    )
+    return 0 if all_models_promoted and not exec_info['drained'] else 1
 
 
 if __name__ == '__main__':
